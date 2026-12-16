@@ -58,7 +58,8 @@ export async function api(path, data = {}, options = {}) {
   const params = host.crypto.aesEcbEncrypt(KEY, `${path}${SEPARATOR}${text}${SEPARATOR}${digest}`);
   let response;
   try {
-    response = await fetch(ORIGIN + path.replace(/^\/api\//, "/eapi/"), {
+    // 个别接口只部署在官方客户端专用的域上（如 interface3 的艺人详情），由调用方指定。
+    response = await fetch((options.origin || ORIGIN) + path.replace(/^\/api\//, "/eapi/"), {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",

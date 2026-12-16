@@ -367,6 +367,92 @@ export async function isLiked({ ids = [] }) {
   return Object.fromEntries(ids.map((x) => [x, set.has(String(x))]));
 }
 
+// 导出 library 后，App 音乐库的三个标签都改走这里：tracks/albums 复用喜欢与收藏专辑的数据，
+// artists 聚合出带真实头像的艺人列表，替代 App 侧拿歌曲专辑封面凑数的兜底。
+export async function library({ kind = "tracks", offset = 0 }) {
+  if (kind === "tracks") return liked({ offset });
+  if (kind === "albums") {
+    // 收藏专辑本是非分页数组约定；库接口需要 { albums, more } 对象。
+    const albums = await savedAlbums({ offset });
+    return { albums, more: albums.length === PAGE };
+  }
+  if (kind !== "artists") return { [kind]: [], more: false };
+  const start = offsetOf(offset);
+  const artists = await libraryArtists();
+  return { artists: artists.slice(start, start + PAGE), more: start + PAGE < artists.length };
+}
+
+// 聚合出的艺人头像来自官方客户端的轻量详情接口：只取名字和头像，
+// 不像 /api/v1/artist/{id} 会连带拉热门歌曲和上百张专辑。
+const AVATAR_ORIGIN = "https://interface3.music.163.com";
+const AVATAR_CONCURRENCY = 6;
+// 单次 library 调用最多补的头像数：资料库会反复刷新，头像按频次优先分批渐进补全。
+const AVATAR_BUDGET = 60;
+
+async function fetchArtistAvatar(artistId) {
+  const j = await api("/api/artist/head/info/get", { id: artistId }, { origin: AVATAR_ORIGIN });
+  const artist = j?.data?.artist;
+  // 结构缺失按失败处理（null，不缓存重试），只有确认存在但确实无图才缓存空串。
+  if (!artist) return null;
+  return model.image(artist.avatar || artist.cover || "");
+}
+
+// 头像持久缓存按账号隔离；空串表示已确认无头像。请求失败不写缓存，下次刷新资料库时重试。
+async function fillAvatars(userId, artists) {
+  const storeKey = `libraryAvatars:${userId}`;
+  const cache = host.storage.get(storeKey) || {};
+  const pending = artists.filter((a) => a.id && !a.imageUrl && !(a.id in cache)).slice(0, AVATAR_BUDGET);
+  for (let i = 0; i < pending.length; i += AVATAR_CONCURRENCY) {
+    const batch = pending.slice(i, i + AVATAR_CONCURRENCY);
+    const urls = await Promise.all(batch.map((a) => fetchArtistAvatar(a.id).catch(() => null)));
+    for (let k = 0; k < batch.length; k++) {
+      if (urls[k] !== null) cache[batch[k].id] = urls[k];
+    }
+  }
+  if (Object.keys(cache).length && pending.length) host.storage.set(storeKey, cache);
+  for (const a of artists) {
+    const url = cache[a.id];
+    if (url) a.imageUrl = `${url}${url.includes("?") ? "&" : "?"}param=176y176`;
+  }
+}
+
+let libraryArtistsCache = null;
+
+async function libraryArtists() {
+  const user = requireAccount();
+  const snapshot = await likedSnapshot(false);
+  const entries = snapshot.entries;
+  const sig = `${entries.length}:${entries[0]?.id || ""}:${entries[entries.length - 1]?.id || ""}`;
+  if (libraryArtistsCache?.key === snapshot.key && libraryArtistsCache.sig === sig) {
+    // 聚合复用缓存，但头像补全要继续跑：上次失败或超出单次预算的部分靠后续刷新渐进补齐。
+    await fillAvatars(user.id, libraryArtistsCache.artists);
+    return libraryArtistsCache.artists;
+  }
+  const missing = [...new Set(entries.map((x) => x.id).filter((trackId) => !snapshot.known.has(trackId)))];
+  for (const track of await details(missing)) snapshot.known.set(track.id, track);
+  // 有编号的按编号聚合（先出现的名字代表艺人），无编号的按名字；频次降序让常用艺人先拿到头像。
+  const merged = new Map();
+  for (const { id: trackId } of entries) {
+    for (const a of snapshot.known.get(trackId)?.artists || []) {
+      const key = a.id || a.name.toLowerCase();
+      if (!key) continue;
+      let entry = merged.get(key);
+      if (!entry) {
+        entry = { id: a.id, name: a.name, imageUrl: a.imageUrl, count: 0 };
+        merged.set(key, entry);
+      }
+      if (!entry.imageUrl && a.imageUrl) entry.imageUrl = a.imageUrl;
+      entry.count++;
+    }
+  }
+  const artists = [...merged.values()].sort((x, y) => y.count - x.count);
+  await fillAvatars(user.id, artists);
+  const result = artists.map(({ id, name, imageUrl }) => ({ id, name, imageUrl }));
+  // fillAvatars 直接改写元素并复用同一个数组，让缓存命中分支的渐进补全生效。
+  libraryArtistsCache = { key: snapshot.key, sig, artists: result };
+  return result;
+}
+
 export async function like({ id: value, on }) {
   requireAccount();
   await api("/api/radio/like", { alg: "itembased", trackId: id(value), like: Boolean(on), time: "3" });

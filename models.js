@@ -1,7 +1,7 @@
 import { t } from "./i18n.js";
 
 const sid = (x) => x == null ? "" : String(x);
-const image = (x) => String(x || "").replace(/^http:\/\//, "https://");
+export const image = (x) => String(x || "").replace(/^http:\/\//, "https://");
 const date = (x) => x > 0 ? new Date(x).toISOString().slice(0, 10) : "";
 
 export function timestamp(x) {
@@ -12,7 +12,9 @@ export function timestamp(x) {
 }
 
 export function artist(x = {}) {
-  return { id: sid(x.id), name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
+  const artistId = sid(x.id);
+  // 网易云用编号 0 占位无效艺人（如「群星」），归一为空串让上层按名字聚合。
+  return { id: artistId === "0" ? "" : artistId, name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
 }
 
 export function album(x = {}) {
