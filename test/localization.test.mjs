@@ -27,7 +27,7 @@ for (const item of manifest.settings || []) {
 
 async function runtime(language = "en") {
   const store = new Map();
-  const prompts = [], requests = [];
+  const prompts = [], requests = [], openedURLs = [];
   let payload;
   const env = { language, status: 200, body: null, settings: {} };
   const context = vm.createContext({
@@ -39,6 +39,7 @@ async function runtime(language = "en") {
       storage: { get: (key) => store.get(key), set: (key, value) => store.set(key, value), remove: (key) => store.delete(key) },
       crypto: { md5: () => "fixture", aesEcbEncrypt: (_, text) => { payload = JSON.parse(text.split("-36cd479b6b5-")[1]); return "fixture"; } },
       signInPrompt: (value = {}) => prompts.push(value),
+      openURL: (url) => openedURLs.push(url),
     },
     fetch: async (url) => {
       requests.push({ url, payload });
@@ -58,7 +59,7 @@ async function runtime(language = "en") {
   const main = load(path.join(root, "index.js"));
   await main.link((specifier, ref) => load(path.resolve(path.dirname(ref.identifier), specifier)));
   await main.evaluate();
-  return { env, store, prompts, requests, plugin: main.namespace, models: modules.get(path.join(root, "models.js")).namespace, i18n: modules.get(path.join(root, "i18n.js")).namespace };
+  return { env, store, prompts, requests, openedURLs, plugin: main.namespace, models: modules.get(path.join(root, "models.js")).namespace, i18n: modules.get(path.join(root, "i18n.js")).namespace };
 }
 
 test("添加到歌单使用原始歌曲编号，且不会重复发送同一编号", async () => {
@@ -1167,4 +1168,29 @@ test("播放上报：曲长短于 30 秒不计，正好 30 秒按半首计", asy
   await r.plugin.playEnded({ track: thirty, played: 15000 });
   assert.equal(r.requests.length, 1);
   assert.equal(playLog(r).json.time, 15);
+});
+
+test("歌曲菜单可复制公开网页链接，不登录、不打开网页，也不请求网络", async () => {
+  const r = await runtime("en");
+  const track = { id: "9007199254740993", source: "netease", url: "https://example.invalid/private" };
+  const items = r.plugin.trackMenu({ track });
+  assert.equal(items.find((item) => item.id === "copy-song-link")?.title, "Copy song link");
+  assert.ok(items.some((item) => item.id === "heartbeat"));
+  assert.ok(items.some((item) => item.id === "open-netease"));
+  const expected = "https://music.163.com/song?id=9007199254740993";
+  assert.deepEqual({ ...r.plugin.menuAction({ id: "copy-song-link", track }) }, { copy: expected });
+  assert.deepEqual(r.openedURLs, []);
+  assert.equal(r.requests.length, 0);
+  assert.deepEqual({ ...r.plugin.menuAction({ id: "open-netease", track }) }, {});
+  assert.deepEqual(r.openedURLs, [expected]);
+});
+
+test("无有效歌曲编号或非网易云音源时不提供复制链接", async () => {
+  const r = await runtime("zh-CN");
+  for (const track of [undefined, { id: "0" }, { id: "11&foo=1" }, { id: "11", source: "local" }]) {
+    assert.ok(!r.plugin.trackMenu({ track }).some((item) => item.id === "copy-song-link"));
+    assert.throws(() => r.plugin.menuAction({ id: "copy-song-link", track }), (e) => e.code === "unavailable");
+  }
+  assert.equal(r.openedURLs.length, 0);
+  assert.equal(r.requests.length, 0);
 });
