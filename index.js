@@ -1079,10 +1079,27 @@ export async function nowPlaying({ track } = {}) {
   await report([{ action: "startplay", json: { id: Number(songId), type: "song", mainsite: "1", mainsiteWeb: "1", content: "id=" } }]);
 }
 
-export async function scrobble({ track, played } = {}) {
+// 网易云按每次上报的 time 累加收听时长，所以时长要在一遍播放结束时按实际听到的
+// 秒数上报（playEnded），不能取 scrobble 阈值那一刻的值——那时往往只放了一半。
+const LONG_TRACK_MS = 4 * 60 * 1000;
+const MIN_LISTEN_MS = 30 * 1000;
+
+// 计不计这一次沿用宿主原来的判定：曲长短于 30 秒的歌不计，其余听满半首（长曲最多
+// 按 4 分钟）；宿主没给时长时退回 30 秒下限。这样排行榜口径不变，只有时长变准。
+const worthReporting = (durationMs, playedMs) => {
+  if (!(durationMs > 0)) return playedMs >= MIN_LISTEN_MS;
+  if (durationMs < MIN_LISTEN_MS) return false;
+  return playedMs >= Math.min(durationMs / 2, LONG_TRACK_MS);
+};
+
+export async function playEnded({ track, played } = {}) {
   const songId = reportable(track);
   if (!songId) return;
-  const seconds = Math.max(1, Math.round((Number(played) || 0) / 1000));
+  const duration = Number(track?.duration) || 0;
+  const listened = Number(played) || 0;
+  if (!worthReporting(duration, listened)) return;
+  // 宿主给的是这一遍实际播过的媒体时间：拖回去重听会超过曲长，照实上报。
+  const seconds = Math.max(1, Math.round(listened / 1000));
   await report([{
     action: "play",
     json: {

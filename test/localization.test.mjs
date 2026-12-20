@@ -1102,3 +1102,69 @@ test("私人漫游电台不需要 seed，未登录报错", async () => {
   const guest = await runtime("zh-CN");
   await assert.rejects(guest.plugin.station({ id: "roam" }), (e) => e.code === "signIn");
 });
+
+const playLog = (runtime) => {
+  const payload = runtime.requests.at(-1)?.payload;
+  assert.ok(payload, "应该发出了播放上报请求");
+  return JSON.parse(payload.logs).find((entry) => entry.action === "play");
+};
+
+const signedIn = async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  const track = (id, duration) => ({ id, name: "fixture", duration, source: "netease" });
+  return { r, track };
+};
+
+test("播放上报：长曲听满 4 分钟才计，time 用实际收听秒数", async () => {
+  const { r, track } = await signedIn();
+  const long = track("9", 20 * 60 * 1000);
+  await r.plugin.playEnded({ track: long, played: 239000 });
+  assert.equal(r.requests.length, 0);
+  await r.plugin.playEnded({ track: long, played: 245000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 245);
+  assert.equal(playLog(r).json.end, "playend");
+});
+
+test("播放上报：短曲按半首计，跳过的不足门槛不报", async () => {
+  const { r, track } = await signedIn();
+  const short = track("10", 40000);
+  await r.plugin.playEnded({ track: short, played: 8000 });
+  assert.equal(r.requests.length, 0);
+  await r.plugin.playEnded({ track: short, played: 25000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 25);
+});
+
+test("播放上报：拖回开头重听照实上报，不按曲长截断", async () => {
+  const { r, track } = await signedIn();
+  await r.plugin.playEnded({ track: track("11", 180000), played: 300000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 300);
+});
+
+test("播放上报：未登录或非本音源不上报", async () => {
+  const r = await runtime("zh-CN");
+  await r.plugin.playEnded({ track: { id: "12", duration: 200000, source: "netease" }, played: 120000 });
+  assert.equal(r.requests.length, 0);
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  await r.plugin.playEnded({ track: { id: "12", duration: 200000, source: "local" }, played: 120000 });
+  await r.plugin.playEnded({ track: { id: "abc", duration: 200000, source: "netease" }, played: 120000 });
+  assert.equal(r.requests.length, 0);
+});
+
+test("播放上报：曲长短于 30 秒不计，正好 30 秒按半首计", async () => {
+  const { r, track } = await signedIn();
+  const twentyNine = track("13", 29000);
+  await r.plugin.playEnded({ track: twentyNine, played: 29000 });
+  assert.equal(r.requests.length, 0);
+  const thirty = track("14", 30000);
+  await r.plugin.playEnded({ track: thirty, played: 14000 });
+  assert.equal(r.requests.length, 0);
+  await r.plugin.playEnded({ track: thirty, played: 15000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 15);
+});
