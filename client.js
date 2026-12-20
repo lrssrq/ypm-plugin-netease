@@ -67,7 +67,7 @@ export async function api(path, data = {}, options = {}) {
         "Cookie": Object.entries(header).map(([k, v]) => `${k}=${v}`).join("; "),
       },
       body: new URLSearchParams({ params }).toString(),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 20000),
     });
   } catch (_) { fail("failed", "无法连接网易云音乐，请检查网络或稍后重试", true); }
   if (!response.ok) {

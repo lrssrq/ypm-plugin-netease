@@ -165,9 +165,19 @@ async function details(ids) {
 }
 
 export async function album({ id: value }) {
-  const j = await api(`/api/v1/album/${id(value)}`);
+  const albumId = id(value);
+  const key = sessionKey(currentId());
+  const catalog = api(`/api/v1/album/${albumId}`);
+  // 收藏状态是账号数据，不在曲库详情中。旁路读取失败不能挡住曲目加载。
+  const status = hasSession()
+    ? api("/api/album/detail/dynamic", { id: albumId }, { timeoutMs: 2500, persist: false }).catch(() => null)
+    : null;
+  const [j, dynamic] = await Promise.all([catalog, status]);
   const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
   const album = model.album(j.album);
+  if (hasSession() && sessionKey(currentId()) === key && typeof dynamic?.isSub === "boolean") {
+    album.saved = dynamic.isSub;
+  }
   return {
     album,
     tracks: (j.songs || []).map((x) => ({ ...model.track(x, privileges.get(String(x.id))), album })),
