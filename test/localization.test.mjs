@@ -1236,3 +1236,60 @@ test("每日推荐为空时仍返回只读详情，旧入口仍使用推荐接�
   assert.equal(r.requests.length, 2);
   assert.ok(r.requests.every((q) => q.url.endsWith("/eapi/v3/discovery/recommend/songs")));
 });
+
+test("专辑详情按当前账号读取单张专辑的收藏布尔值", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/album/detail/dynamic")) {
+      assert.equal(payload.id, "9");
+      return { code: 200, isSub: r.store.get("account").id === "42" };
+    }
+    assert.ok(url.endsWith("/eapi/v1/album/9"));
+    return { code: 200, album: { id: 9, name: "专辑" }, songs: [{ id: 90, name: "歌曲" }] };
+  };
+  const saved = await r.plugin.album({ id: "9" });
+  assert.equal(saved.album.saved, true);
+  assert.equal(saved.tracks[0].id, "90");
+  assert.equal(r.requests.length, 2);
+  r.store.set("cookies", { MUSIC_U: "other-fixture-session" });
+  r.store.set("account", { id: "43" });
+  r.store.set("sessionEpoch", 1);
+  assert.equal((await r.plugin.album({ id: "9" })).album.saved, false);
+  assert.equal(r.requests.length, 4);
+  assert.ok(!r.requests.some(({ url }) => url.includes("/sublist")));
+});
+
+test("专辑详情未登录不读收藏，状态失败或非布尔值时仍返回曲目", async () => {
+  const r = await runtime("zh-CN");
+  let status = { code: 503 };
+  r.env.reply = (_, url) => url.endsWith("/eapi/album/detail/dynamic")
+    ? status : { code: 200, album: { id: 9, name: "专辑" }, songs: [{ id: 90, name: "歌曲" }] };
+  const guest = await r.plugin.album({ id: "9" });
+  assert.equal(r.requests.length, 1);
+  assert.ok(!Object.hasOwn(guest.album, "saved"));
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  for (const reply of [{ code: 503 }, { code: 200 }, { code: 200, isSub: "false" }]) {
+    status = reply;
+    const detail = await r.plugin.album({ id: "9" });
+    assert.ok(!Object.hasOwn(detail.album, "saved"));
+    assert.equal(detail.tracks[0].id, "90");
+  }
+});
+
+test("读取专辑中切换账号时不沿用上一账号的收藏状态", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.reply = (_, url) => {
+    if (url.endsWith("/eapi/album/detail/dynamic")) {
+      r.store.set("sessionEpoch", 1);
+      r.store.set("account", { id: "43" });
+      return { code: 200, isSub: true };
+    }
+    return { code: 200, album: { id: 9, name: "专辑" }, songs: [] };
+  };
+  assert.ok(!Object.hasOwn((await r.plugin.album({ id: "9" })).album, "saved"));
+});
