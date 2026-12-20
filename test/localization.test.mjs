@@ -32,6 +32,7 @@ async function runtime(language = "en") {
   const env = { language, status: 200, body: null, settings: {} };
   const context = vm.createContext({
     URL, URLSearchParams, AbortSignal, console,
+    Date: class extends Date { static now() { return env.now ?? Date.now(); } },
     setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 1)),
     host: {
       setting: (key) => env.settings[key] ?? "",
@@ -248,11 +249,21 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
     if (payload.limit === 50) return { code: 200, data: { list: [{ data: track(5, "最近一") }] } };
     return { code: 200, data: { dailySongs: [track(1, "日推一"), track(2, "日推二")] } };
   };
+  r.env.now = Date.parse("2026-12-19T15:59:59Z");
   const home = await r.plugin.home();
   const modes = home.sections.find((s) => s.style === "modes").modes;
   // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 最近播放 / 私人漫游
   assert.equal(modes.length, 6);
   assert.equal(modes[0].tracks.map((t) => t.id).join(","), "1,2");
+  assert.equal(modes[0].playlist, "daily-recommendations-2026-12-19");
+  const daily = await r.plugin.playlist({ id: modes[0].playlist });
+  assert.equal(daily.id, modes[0].playlist);
+  assert.equal(daily.name, "每日推荐");
+  assert.equal(daily.fixed, true);
+  assert.equal(daily.mine, false);
+  assert.equal(daily.trackCount, 2);
+  assert.equal(daily.tracks.map((t) => t.id).join(","), "1,2");
+  assert.ok(r.requests.at(-1).url.endsWith("/eapi/v3/discovery/recommend/songs"));
   assert.equal(modes[1].playlist, "77");
   assert.equal(modes[2].station, "heartbeat");
   assert.equal(modes[3].playlist, "7");
@@ -263,6 +274,10 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   assert.equal(home.sections.find((s) => s.style === "shelf").playlists.map((p) => p.id).join(","), "88");
   // 有日推大卡时不再重复放每日推荐链接
   assert.ok(!home.sections.some((s) => s.links?.some((l) => l.page === "daily")));
+  // 北京时间跨日后，刷新首页必须引用新的详情缓存键。
+  r.env.now += 1000;
+  const nextHome = await r.plugin.home();
+  assert.equal(nextHome.sections.find((s) => s.style === "modes").modes[0].playlist, "daily-recommendations-2026-12-20");
 });
 
 test("九种语言覆盖全部文案，动态占位符保持一致", () => {
@@ -1193,4 +1208,31 @@ test("无有效歌曲编号或非网易云音源时不提供复制链接", async
   }
   assert.equal(r.openedURLs.length, 0);
   assert.equal(r.requests.length, 0);
+});
+
+test("每日推荐详情未登录时不请求数据，且虚拟歌单不能加歌或删歌", async () => {
+  const r = await runtime("zh-CN");
+  const id = "daily-recommendations-2026-12-20";
+  await assert.rejects(r.plugin.playlist({ id }), (e) => e.code === "signIn");
+  assert.equal(r.requests.length, 0);
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  await assert.rejects(r.plugin.addToPlaylist({ id, trackIds: ["11"] }), (e) => e.code === "unavailable");
+  await assert.rejects(r.plugin.removeFromPlaylist({ id, trackIds: ["11"] }), (e) => e.code === "unavailable");
+  assert.equal(r.requests.length, 0);
+});
+
+test("每日推荐为空时仍返回只读详情，旧入口仍使用推荐接口", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.body = { code: 200, data: { dailySongs: [] } };
+  const detail = await r.plugin.playlist({ id: "daily-recommendations-2026-12-20" });
+  assert.ok(detail.fixed);
+  assert.equal(detail.trackCount, 0);
+  assert.equal(detail.tracks.length, 0);
+  const page = await r.plugin.browse({ page: "daily" });
+  assert.equal(page.sections[0].tracks.length, 0);
+  assert.equal(r.requests.length, 2);
+  assert.ok(r.requests.every((q) => q.url.endsWith("/eapi/v3/discovery/recommend/songs")));
 });

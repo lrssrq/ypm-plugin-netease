@@ -4,6 +4,9 @@ import { t } from "./i18n.js";
 
 const PAGE = 50;
 const COMMENT_PAGE = 20;
+const DAILY_PLAYLIST = /^daily-recommendations-\d{4}-\d{2}-\d{2}$/;
+// 宿主按歌单 ID 缓存详情；按网易云的日期换 ID，避免刷新首页后仍打开昨天的列表。
+const dailyPlaylistId = () => `daily-recommendations-${new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)}`;
 const LIKED_TTL = 30000;
 const LIKED_PAGE_TTL = 5 * 60 * 1000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -180,7 +183,22 @@ export async function artist({ id: value }) {
   return { artist: model.artist(j.artist), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
 }
 
+async function dailyTracks() {
+  const j = await api("/api/v3/discovery/recommend/songs", {});
+  return (j.data?.dailySongs || []).map((x) => model.track(x));
+}
+
 export async function playlist({ id: value }) {
+  // 日推是插件内的只读列表，不是网易云歌单，不能传给普通歌单接口。
+  if (typeof value === "string" && DAILY_PLAYLIST.test(value)) {
+    requireAccount();
+    const tracks = await dailyTracks();
+    return {
+      id: value, name: t("每日推荐"), subtitle: t("根据你的听歌喜好更新"),
+      imageUrl: tracks.find((track) => track.album?.imageUrl)?.album.imageUrl || "",
+      fixed: true, mine: false, trackCount: tracks.length, tracks,
+    };
+  }
   const j = await api("/api/v6/playlist/detail", { id: id(value), n: 1000, s: 0 });
   if (!j.playlist) fail("unavailable", "歌单不存在，或没有访问权限");
   const p = j.playlist;
@@ -530,10 +548,9 @@ export async function home() {
     const heroes = [];
     let daily = false;
     try {
-      const d = await api("/api/v3/discovery/recommend/songs", {});
-      const tracks = (d.data?.dailySongs || []).map((x) => model.track(x));
+      const tracks = await dailyTracks();
       if (tracks.length) {
-        heroes.push({ title: t("每日推荐"), subtitle: t("根据你的听歌喜好更新"), tracks });
+        heroes.push({ title: t("每日推荐"), subtitle: t("根据你的听歌喜好更新"), playlist: dailyPlaylistId(), tracks });
         daily = true;
       }
     } catch (e) {
@@ -867,8 +884,7 @@ export async function browse({ page = "" }) {
   if (page === "cloud" || page.startsWith("cloud:")) return cloudPage(page);
   if (page === "daily") {
     requireAccount();
-    const j = await api("/api/v3/discovery/recommend/songs", {});
-    return { title: t("每日推荐歌曲"), sections: [{ tracks: (j.data?.dailySongs || []).map((x) => model.track(x)) }] };
+    return { title: t("每日推荐歌曲"), sections: [{ tracks: await dailyTracks() }] };
   }
   if (page === "new-albums") {
     const j = await api("/api/discovery/newAlbum");
