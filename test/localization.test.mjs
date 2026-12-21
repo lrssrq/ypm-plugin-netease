@@ -1293,3 +1293,34 @@ test("读取专辑中切换账号时不沿用上一账号的收藏状态", async
   };
   assert.ok(!Object.hasOwn((await r.plugin.album({ id: "9" })).album, "saved"));
 });
+
+const cloudCoverA = "https://p1.music.126.net/a.jpg";
+const cloudCoverB = "https://p2.music.126.net/b.jpg";
+for (const [label, fields, expected] of [
+  ["顶层 HTTP 封面优先并转 HTTPS", { cover: cloudCoverA.replace("https:", "http:"), simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverA],
+  ["使用新结构专辑封面", { simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["使用旧结构专辑封面", { simpleSong: { album: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["使用新结构备用封面", { simpleSong: { al: { blurPicUrl: cloudCoverB } } }, cloudCoverB],
+  ["忽略数字封面编号", { cover: 12345, simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["忽略空白封面", { cover: "   ", simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["空 al 不挡住旧结构备用封面", { simpleSong: { al: {}, album: { blurPicUrl: cloudCoverB } } }, cloudCoverB],
+  ["无封面数据时留空", {}, ""],
+  ["拒绝无效链接并继续找封面", { cover: "https://", simpleSong: { al: { picUrl: "file:///a.jpg" }, album: { blurPicUrl: cloudCoverB } } }, cloudCoverB],
+  ["全部候选链接无效时留空", { cover: "0", simpleSong: { al: { blurPicUrl: "file:///a.jpg" } } }, ""],
+]) {
+  test(`云盘封面：${label}`, async () => {
+    const r = await runtime("zh-CN");
+    r.store.set("cookies", { MUSIC_U: "fixture-session" });
+    r.store.set("account", { id: "42" });
+    r.env.body = { code: 200, count: 1, hasMore: false, data: [{
+      ...fields, songId: "900001", simpleSong: { id: 1, noCopyrightRcmd: { type: 1 }, ...fields.simpleSong },
+    }] };
+    const page = await r.plugin.browse({ page: "cloud" });
+    const [track] = page.sections[0].tracks;
+    assert.equal(track.id, "900001");
+    assert.equal(track.unavailable, false);
+    assert.equal(r.requests.length, 1);
+    assert.ok(r.requests[0].url.endsWith("/eapi/v1/cloud/get"));
+    assert.equal(track.album.imageUrl, expected);
+  });
+}

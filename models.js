@@ -46,6 +46,19 @@ export function playlist(x = {}, userId = "") {
   };
 }
 
+// 云盘 cover 也可能是编号或占位值，不能让它覆盖后面的有效图片链接。
+function cloudCoverURL(...candidates) {
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const value = candidate.trim();
+    if (!/^https?:\/\//i.test(value)) continue;
+    try {
+      if (new URL(value).hostname) return value.replace(/^http:\/\//i, "https://");
+    } catch (_) { /* 尝试下一个候选链接 */ }
+  }
+  return "";
+}
+
 export function cloudTrack(x = {}) {
   const song = x.simpleSong && typeof x.simpleSong === "object" ? x.simpleSong : {};
   // 云盘编号可能不同于匹配到的公共曲库编号，播放必须保留上传记录的 songId。
@@ -53,7 +66,12 @@ export function cloudTrack(x = {}) {
   const mapped = track({
     ...song, id: songId, name: x.songName || song.name || x.fileName,
     ar: song.ar?.length ? song.ar : song.artists?.length ? song.artists : [{ name: x.artist || t("未知歌手") }],
-    al: { ...(song.al || song.album || {}), name: x.album || song.al?.name || song.album?.name || t("未知专辑"), picUrl: x.cover || song.al?.picUrl || song.album?.picUrl },
+    al: {
+      ...(song.al || song.album || {}),
+      name: x.album || song.al?.name || song.album?.name || t("未知专辑"),
+      picUrl: cloudCoverURL(x.cover, song.al?.picUrl, song.album?.picUrl, song.al?.blurPicUrl, song.album?.blurPicUrl),
+      blurPicUrl: "",
+    },
   });
   // 公共曲库下架不代表用户自己的云盘文件不可播，授权由取播放地址的接口确认。
   return { ...mapped, unavailable: !songId };
