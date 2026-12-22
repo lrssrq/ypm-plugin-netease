@@ -190,7 +190,7 @@ export async function artist({ id: value }) {
     api(`/api/v1/artist/${artistId}`),
     api(`/api/artist/albums/${artistId}`, { limit: 100, offset: 0, total: true }),
   ]);
-  return { artist: model.artist(j.artist), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
+  return { artist: withImages(model.artist(j.artist)), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
 }
 
 async function dailyTracks() {
@@ -393,6 +393,42 @@ export async function isLiked({ ids = [] }) {
   if (!hasSession()) return Object.fromEntries(ids.map((x) => [x, false]));
   const set = new Set(await likedIds());
   return Object.fromEntries(ids.map((x) => [x, set.has(String(x))]));
+}
+
+// 3.2.0 按 images 选尺寸（画 ≤256 用 small、≤512 用 medium，更大用 large），imageUrl 只当键：
+// 只给 imageUrl 时 App 会去下原图——又慢又拿不到方形缩略。
+const AVATAR_TIERS = { small: 256, medium: 512, large: 1024 };
+
+function sizedImages(url) {
+  if (!url) return undefined;
+  const at = (px) => `${url}${url.includes("?") ? "&" : "?"}param=${px}y${px}`;
+  return { small: at(AVATAR_TIERS.small), medium: at(AVATAR_TIERS.medium), large: at(AVATAR_TIERS.large) };
+}
+
+function withImages(artist) {
+  const images = sizedImages(artist.imageUrl);
+  return images ? { ...artist, images } : artist;
+}
+
+// 3.2.0 起 App 的艺人标签只展示关注艺人，不再请求 library({ kind: "artists" })。
+export async function followedArtists({ offset = 0, limit = 50 } = {}) {
+  requireAccount();
+  const j = await api("/api/artist/sublist", { offset, limit, total: true });
+  const artists = (Array.isArray(j.data) ? j.data : []).map((x) => withImages(model.artist(x)));
+  // 分页标志是 hasMore（不是 more）：漏读它，宿主翻完第一页就停，只显示 50 个。
+  return { artists, more: Boolean(j.hasMore) && artists.length > 0 };
+}
+
+// 导出 library 后，App 音乐库的 tracks / albums 标签都改走这里：分别复用喜欢与收藏专辑的数据；
+// 别的 kind 给空页，不报错。
+export async function library({ kind = "tracks", offset = 0 }) {
+  if (kind === "tracks") return liked({ offset });
+  if (kind === "albums") {
+    // 收藏专辑本是非分页数组约定；库接口需要 { albums, more } 对象。
+    const albums = await savedAlbums({ offset });
+    return { albums, more: albums.length === PAGE };
+  }
+  return { [kind]: [], more: false };
 }
 
 export async function like({ id: value, on }) {

@@ -12,7 +12,9 @@ export function timestamp(x) {
 }
 
 export function artist(x = {}) {
-  return { id: sid(x.id), name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
+  const artistId = sid(x.id);
+  // 网易云用编号 0 占位无效艺人（如「群星」），归一为空串让上层按名字聚合。
+  return { id: artistId === "0" ? "" : artistId, name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
 }
 
 export function album(x = {}) {
