@@ -15,9 +15,18 @@ async function runtime() {
   const store = new Map();
   const requests = [];
   let payload;
-  const env = { status: 200, statusFor: null, reply: null, hold: null };
+  const env = { status: 200, statusFor: null, reply: null, hold: null, timeouts: [] };
   const context = vm.createContext({
-    URL, URLSearchParams, AbortSignal, console,
+    URL, URLSearchParams, console,
+    // 记下每次 AbortSignal.timeout 的毫秒数，才钉得住各接口的请求超时。
+    AbortSignal: new Proxy(AbortSignal, {
+      get(target, prop) {
+        if (prop === "timeout") return (ms) => { env.timeouts.push(ms); return AbortSignal.timeout(ms); };
+        const value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+    Date: class extends Date { static now() { return env.now ?? Date.now(); } },
     setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 1)),
     host: {
       setting: () => "",
@@ -247,7 +256,7 @@ const holdAvatar = (artistId, promise) => ({
   promise,
 });
 
-test("一轮刷新最多补 60 个头像，后续轮次接着补", async () => {
+test("一次刷新把整张艺人表的头像补齐，后续刷新不再发请求", async () => {
   const r = await runtime();
   login(r);
   r.env.reply = manyArtistsReply(151);
@@ -256,44 +265,34 @@ test("一轮刷新最多补 60 个头像，后续轮次接着补", async () => {
   assert.equal(first.length, 151);
   assert.deepEqual(
     json(avatarCalls(r).map((q) => Number(q.payload.id))),
-    Array.from({ length: 60 }, (_, i) => 1000 + i),
+    Array.from({ length: 151 }, (_, i) => 1000 + i),
   );
-  assert.equal(first.filter((a) => a.imageUrl).length, 60);
-  assert.equal(first[150].imageUrl, "");
-  assert.ok(r.env.peak <= 6, `并发峰值 ${r.env.peak} 超过 6`);
+  assert.equal(first.filter((a) => a.imageUrl).length, 151);
+  assert.ok(r.env.peak <= 10, `并发峰值 ${r.env.peak} 超过 10`);
 
-  await pumpAllArtists(r);
-  assert.equal(avatarCalls(r).length, 120);
-  await pumpAllArtists(r);
-  assert.equal(avatarCalls(r).length, 151);
   const before = avatarCalls(r).length;
   await pumpAllArtists(r);
   assert.equal(avatarCalls(r).length, before);
   assert.equal(new Set(avatarCalls(r).map((q) => q.payload.id)).size, 151);
 });
 
-test("头部艺人持续失败时，后续轮次先补没试过的", async () => {
+test("失败的艺人不进持久缓存，下一次刷新只重试它们", async () => {
   const r = await runtime();
   login(r);
   r.env.reply = manyArtistsReply(151, { failIds: new Set(Array.from({ length: 60 }, (_, i) => 1000 + i)) });
   const ids = (from, count) => Array.from({ length: count }, (_, i) => from + i);
 
-  // 第一轮：预算 60 全落在头部，页 2–4 不再重试同一批。
-  await pumpAllArtists(r);
-  assert.deepEqual(json(avatarCalls(r).map((q) => Number(q.payload.id))), ids(1000, 60));
-
-  // 第二轮：预算先给没试过的尾部艺人，失败的头部一个都不重试。
-  const second = await pumpAllArtists(r);
-  assert.deepEqual(json(avatarCalls(r).slice(60).map((q) => Number(q.payload.id))), ids(1060, 60));
-  assert.equal(second.find((a) => a.id === "1060").imageUrl, "https://p1.music.126.net/avatar-1060.jpg?param=176y176");
-
-  // 第三轮：剩下的 31 个新候选先补，预算余量才轮到失败过的。
-  await pumpAllArtists(r);
-  assert.deepEqual(json(avatarCalls(r).slice(120).map((q) => Number(q.payload.id))), [...ids(1120, 31), ...ids(1000, 29)]);
-
-  // 失败的始终不进持久缓存。
+  // 一次刷新把 151 个都试一遍，失败的不落盘。
+  const first = await pumpAllArtists(r);
+  assert.deepEqual(json(avatarCalls(r).map((q) => Number(q.payload.id))), ids(1000, 151));
+  assert.equal(first.filter((a) => a.imageUrl).length, 91);
   const cached = Object.keys(r.store.get("libraryAvatars:42")).map(Number).sort((x, y) => x - y);
   assert.deepEqual(json(cached), ids(1060, 91));
+
+  // 下一次刷新只重试失败过的那 60 个。
+  const second = await pumpAllArtists(r);
+  assert.deepEqual(json(avatarCalls(r).slice(151).map((q) => Number(q.payload.id))), ids(1000, 60));
+  assert.equal(second.filter((a) => a.imageUrl).length, 91);
 });
 
 test("红心中间换歌后重建聚合", async () => {
@@ -342,16 +341,16 @@ test("加载中再次触发 offset 0 不重复发头像请求", async () => {
   let release;
   r.env.hold = holdAvatar(1000, new Promise((resolve) => { release = resolve; }));
 
-  // 第一路：发出第一批 6 个头像请求，其中 5 个已完成、1000 还卡着。
+  // 第一路：发出第一批 10 个头像请求，其中 9 个已完成、1000 还卡着。
   const first = r.plugin.library({ kind: "artists", offset: 0 });
-  await waitFor(() => avatarCalls(r).length === 6 && r.env.avatarDone === 5);
+  await waitFor(() => avatarCalls(r).length === 10 && r.env.avatarDone === 9);
 
   // 第二路：加载中再次触发 offset 0（新一轮）。它的第一批全是内存命中与在飞 join，卡在 1000 上，
   // 所以放行前不会再发任何请求。
   const second = r.plugin.library({ kind: "artists", offset: 0 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const during = avatarCalls(r).map((q) => q.payload.id);
-  assert.equal(during.length, 6);
+  assert.equal(during.length, 10);
   assert.equal(new Set(during).size, during.length);
 
   release();
@@ -507,19 +506,19 @@ test("切号发生在补红心快照期间时，不会重置新账号的轮次",
 
   switchAccount(r, "7", "另一个用户");
   r.env.hold = null;
-  // 账号 7 的第一页：本轮用掉 60 个预算。
+  // 账号 7 的第一页：一次刷新把 151 个头像全填完。
   await r.plugin.library({ kind: "artists", offset: 0 });
-  assert.equal(avatarCalls(r).length, 60);
+  assert.equal(avatarCalls(r).length, 151);
 
   // 旧调用恢复：不应把模块状态钉回旧账号。
   release();
   await stale;
 
-  // 账号 7 同一轮的续页：预算已用完，不该再发头像请求。
+  // 账号 7 同一轮的续页：整表已填完，不该再发头像请求。
   await r.plugin.library({ kind: "artists", offset: 50 });
   assert.deepEqual(
     json(avatarCalls(r).map((q) => q.payload.id).filter((x) => Number(x) >= 3000).map(Number)),
-    Array.from({ length: 60 }, (_, i) => 3000 + i),
+    Array.from({ length: 151 }, (_, i) => 3000 + i),
   );
 });
 
@@ -538,7 +537,7 @@ test("扫码直接换账号（epoch 不变）时也不会重置新账号的轮�
   switchAccountInPlace(r, "7", "另一个用户");
   r.env.hold = null;
   await r.plugin.library({ kind: "artists", offset: 0 });
-  assert.equal(avatarCalls(r).length, 60);
+  assert.equal(avatarCalls(r).length, 151);
 
   release();
   await stale;
@@ -546,7 +545,7 @@ test("扫码直接换账号（epoch 不变）时也不会重置新账号的轮�
   await r.plugin.library({ kind: "artists", offset: 50 });
   assert.deepEqual(
     json(avatarCalls(r).map((q) => q.payload.id).filter((x) => Number(x) >= 3000).map(Number)),
-    Array.from({ length: 60 }, (_, i) => 3000 + i),
+    Array.from({ length: 151 }, (_, i) => 3000 + i),
   );
 });
 
@@ -559,7 +558,7 @@ test("重叠轮次写盘不抹掉别的轮次已落盘的条目", async () => {
 
   // 这一轮的第一批已派发，被 1000 卡住。
   const round = r.plugin.library({ kind: "artists", offset: 0 });
-  await waitFor(() => avatarCalls(r).length === 6);
+  await waitFor(() => avatarCalls(r).length === 10);
 
   // 另一轮在批间把 1150 落盘了（本轮预算内不会去取它）。
   const otherAt = Date.now();
@@ -571,7 +570,7 @@ test("重叠轮次写盘不抹掉别的轮次已落盘的条目", async () => {
   const stored = r.store.get("libraryAvatars:42");
   assert.equal(stored["1150"]?.url, "https://p1.music.126.net/other-1150.jpg");
   assert.equal(stored["1150"]?.at, otherAt);
-  assert.equal(Object.keys(stored).length, 61);
+  assert.equal(Object.keys(stored).length, 151);
 });
 
 test("聚合缓存命中时，内存已淘汰且持久条目过期的头像会重新取", async () => {
@@ -632,7 +631,7 @@ test("别的轮次已落盘的条目在批间被复用：不重发，也不刷�
 
   // 这一轮的第一批已派发，被 1000 卡住；1011 落在第二批。
   const round = r.plugin.library({ kind: "artists", offset: 0 });
-  await waitFor(() => avatarCalls(r).length === 6);
+  await waitFor(() => avatarCalls(r).length === 10);
 
   // 另一轮在批间把 1011 落盘并从请求表淘汰：这一轮的第二批只能靠持久缓存兜底。
   const seededAt = Date.now();
@@ -646,7 +645,7 @@ test("别的轮次已落盘的条目在批间被复用：不重发，也不刷�
   assert.equal(r.store.get("libraryAvatars:42")["1011"].at, seededAt);
 });
 
-test("头像缓存未过期时命中，过期或旧格式时重新取", async () => {
+test("头像缓存未过期时命中，过期时重新取", async () => {
   const hit = await runtime();
   login(hit);
   hit.env.reply = likedReply(1);
@@ -665,14 +664,6 @@ test("头像缓存未过期时命中，过期或旧格式时重新取", async ()
   const again = await expired.plugin.library({ kind: "artists", offset: 0 });
   assert.deepEqual(json(avatarCalls(expired).map((q) => q.payload.id)), ["11", "22"]);
   assert.equal(again.artists[0].imageUrl, "https://p1.music.126.net/avatar-11.jpg?param=176y176");
-
-  // 旧版直接存字符串的条目按过期处理。
-  const legacy = await runtime();
-  login(legacy);
-  legacy.env.reply = likedReply(1);
-  legacy.store.set("libraryAvatars:42", { 11: "https://p1.music.126.net/cached-11.jpg" });
-  await legacy.plugin.library({ kind: "artists", offset: 0 });
-  assert.deepEqual(json(avatarCalls(legacy).map((q) => q.payload.id)), ["11", "22"]);
 });
 
 test("持久头像缓存超过上限时淘汰最旧的条目", async () => {
@@ -754,24 +745,28 @@ test("切号来回（42→7→42）仍复用之前的在飞请求", async () => 
   assert.equal(page.artists.find((a) => a.id === "11").imageUrl, "https://p1.music.126.net/avatar-11.jpg?param=176y176");
 });
 
-test("内存命中与在飞 join 不占预算：另一轮仍能发满 60 个新请求", async () => {
+test("内存命中与在飞 join 不重复发请求：重叠的两轮合起来每个艺人只发一次", async () => {
   const r = await runtime();
   login(r);
   r.env.reply = manyArtistsReply(151);
   let release;
-  // 卡住第一轮最后一批里的 1059：前 59 个已落定未落盘，1059 还在飞。
-  r.env.hold = holdAvatar(1059, new Promise((resolve) => { release = resolve; }));
+  // 卡住第一轮第一批里的 1000：其余 9 个已落定未落盘。
+  r.env.hold = holdAvatar(1000, new Promise((resolve) => { release = resolve; }));
   const first = r.plugin.library({ kind: "artists", offset: 0 });
-  await waitFor(() => avatarCalls(r).length === 60 && r.env.avatarDone === 59);
+  await waitFor(() => avatarCalls(r).length === 10 && r.env.avatarDone === 9);
 
+  // 第二轮（offset 0）重叠进来：第一批全是内存命中与 join，不会自己再问一遍。
   const second = r.plugin.library({ kind: "artists", offset: 0 });
-  release();
-  await Promise.all([first, second]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(avatarCalls(r).length, 10);
 
+  release();
+  const [a, b] = await Promise.all([first, second]);
   const ids = avatarCalls(r).map((q) => Number(q.payload.id));
   assert.equal(new Set(ids).size, ids.length);
-  // 第二轮前 60 个候选全是内存命中与 join，不占预算，所以它还能发满 60 个新请求。
-  assert.deepEqual(json(ids.filter((x) => x >= 1060).sort((x, y) => x - y)), Array.from({ length: 60 }, (_, i) => 1060 + i));
+  assert.equal(ids.length, 151);
+  assert.ok(a.artists.every((x) => x.imageUrl), "第一轮也要把整表填满");
+  assert.ok(b.artists.every((x) => x.imageUrl), "第二轮也要把整表填满");
 });
 
 // 四个账号各有一张红心歌单、三个艺人：用来把会话条目挤出上限。
@@ -880,7 +875,7 @@ function budgetLeakReply(version) {
   };
 }
 
-test("轮次被重置后，旧调用的预算不会记到新轮次上", async () => {
+test("重叠的两轮各自钉住自己的轮次：都把整表填满，也不重复发请求", async () => {
   const r = await runtime();
   login(r);
   r.env.reply = budgetLeakReply(1);
@@ -894,9 +889,9 @@ test("轮次被重置后，旧调用的预算不会记到新轮次上", async ()
     },
   };
 
-  // A：发出第一批 1000–1005，被 1000 卡住。
+  // A：发出第一批 1000–1009，被 1000 卡住。
   const first = r.plugin.library({ kind: "artists", offset: 0 });
-  await waitFor(() => avatarCalls(r).length === 6 && r.env.avatarDone === 5);
+  await waitFor(() => avatarCalls(r).length === 10 && r.env.avatarDone === 9);
 
   // 红心多一首（艺人 2000 排在最前）：B 是新一轮，它的第一批里有 2000——卡住它，让 A 先跑完。
   await r.plugin.like({ id: "5999", on: true });
@@ -904,17 +899,18 @@ test("轮次被重置后，旧调用的预算不会记到新轮次上", async ()
   const second = r.plugin.library({ kind: "artists", offset: 0 });
   await waitFor(() => avatarCalls(r).some((q) => q.payload.id === "2000"));
 
-  // 放行 1000：A 把剩下的 54 个发完并落盘；B 仍卡在 2000 上。
+  // 放行 1000：A 把 120 个发完并落盘；B 仍卡在 2000 上。
   releases[1000]();
-  await waitFor(() => avatarCalls(r).length === 61 && r.env.avatarDone === 60);
+  await waitFor(() => avatarCalls(r).length === 121 && r.env.avatarDone === 120);
 
   releases[2000]();
-  await Promise.all([first, second]);
+  const [a, b] = await Promise.all([first, second]);
 
-  // B 的预算只算它自己发的：2000 之外还能发 59 个（1060–1118）。
-  // 如果 A 重置后的 54 次派发记到了 B 的轮次上，B 只能再发 5 个。
-  const ids = avatarCalls(r).map((q) => Number(q.payload.id)).filter((x) => x >= 1060 && x < 2000).sort((x, y) => x - y);
-  assert.deepEqual(json(ids), Array.from({ length: 59 }, (_, i) => 1060 + i));
+  const ids = avatarCalls(r).map((q) => Number(q.payload.id));
+  assert.equal(new Set(ids).size, ids.length);
+  assert.equal(ids.length, 121);
+  assert.ok(a.artists.every((x) => x.imageUrl), "旧调用也要把自己那份填满");
+  assert.ok(b.artists.every((x) => x.imageUrl), "新轮次也要把自己那份填满");
 });
 
 test("同会话重建换了聚合数组时，旧调用仍返回自己填好头像的那一份", async () => {
@@ -1014,27 +1010,170 @@ test("内存只淘汰已落盘的条目：别的轮次卡住时，它已取回�
   assert.equal(new Set(refetched).size, 59);
 });
 
-test("批内预算检查：批开始时预算只剩几个，就只发几个", async () => {
+
+test("一次刷新超过时间预算就收手，剩下的留给下一次刷新", async () => {
   const r = await runtime();
   login(r);
-  r.env.reply = manyArtistsReply(151);
-  let release;
-  r.env.hold = holdAvatar(1030, new Promise((resolve) => { release = resolve; }));
+  const base = manyArtistsReply(151);
+  r.env.now = Date.now();
+  r.env.reply = (p, url) => {
+    // 每个头像请求把时钟拨快 10 秒：一批之后就该超时收手。
+    if (url.endsWith("/eapi/artist/head/info/get")) r.env.now += 10000;
+    return base(p, url);
+  };
 
-  // 前 6 批已派发 36 个（1030 还卡着）。
-  const round = r.plugin.library({ kind: "artists", offset: 0 });
-  await waitFor(() => avatarCalls(r).length === 36 && r.env.avatarDone === 35);
+  const first = await pumpAllArtists(r);
+  const sent = avatarCalls(r).length;
+  assert.ok(sent >= 10 && sent < 151, `超时应提前收手，实际发了 ${sent} 个`);
+  assert.equal(first.filter((a) => a.imageUrl).length, sent);
 
-  // 另一轮在批间把 1036–1038 落盘：下一批变成 3 个命中 + 3 个派发，预算从 36 走到 39。
-  const at = Date.now();
+  // 时钟回到现在：下一次刷新把剩下的补齐。
+  r.env.reply = base;
+  r.env.now = Date.now();
+  const second = await pumpAllArtists(r);
+  assert.equal(avatarCalls(r).length, 151);
+  assert.equal(second.filter((a) => a.imageUrl).length, 151);
+});
+
+test("关注歌手列表：followedArtists 分页返回关注艺人", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = (p, url) => {
+    if (url.endsWith("/eapi/artist/sublist")) {
+      return {
+        code: 200,
+        data: [
+          { id: 11, name: "歌手甲", picUrl: "http://p1.music.126.net/a11.jpg" },
+          { id: 0, name: "群星" },
+        ],
+        more: true,
+        count: 2,
+      };
+    }
+    return likedReply(1)(p, url);
+  };
+  const page = await r.plugin.followedArtists({ offset: 50, limit: 50 });
+  assert.deepEqual(json(page.artists.map((a) => [a.id, a.name, a.imageUrl])), [
+    ["11", "歌手甲", "https://p1.music.126.net/a11.jpg"],
+    ["", "群星", ""],
+  ]);
+  assert.equal(page.more, true);
+  const call = r.requests.find((q) => q.url.endsWith("/eapi/artist/sublist"));
+  assert.equal(call.payload.offset, 50);
+  assert.equal(call.payload.limit, 50);
+});
+
+test("没有关注歌手时返回空列表且不再翻页；未登录报错", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = (p, url) => (url.endsWith("/eapi/artist/sublist") ? { code: 200, data: [], more: false } : likedReply(1)(p, url));
+  const page = await r.plugin.followedArtists({});
+  assert.deepEqual(json(page), { artists: [], more: false });
+
+  const guest = await runtime();
+  await assert.rejects(guest.plugin.followedArtists({}), (e) => e.code === "signIn");
+});
+
+test("插件清单允许在 3.0.0 上加载", () => {
+  const manifest = JSON.parse(readFileSync(path.join(root, "plugin.json"), "utf8"));
+  // 3.0.0 起宿主就具备我们用到的全部 host 能力，未知导出被忽略，所以下限是 3.0.0。
+  assert.equal(manifest.minAppVersion, "3.0.0");
+});
+
+test("关注歌手与艺人页都带三档方形缩略，imageUrl 保持原图", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = (p, url) => {
+    if (url.endsWith("/eapi/artist/sublist")) {
+      return { code: 200, data: [{ id: 11, name: "歌手甲", picUrl: "http://p1.music.126.net/a11.jpg" }, { id: 12, name: "歌手乙" }], more: false };
+    }
+    if (url.endsWith("/eapi/v1/artist/11")) {
+      return { code: 200, artist: { id: 11, name: "歌手甲", picUrl: "http://p1.music.126.net/a11.jpg" }, hotSongs: [] };
+    }
+    if (url.endsWith("/eapi/artist/albums/11")) return { code: 200, hotAlbums: [] };
+    return likedReply(1)(p, url);
+  };
+  const followed = await r.plugin.followedArtists({});
+  assert.equal(followed.artists[0].imageUrl, "https://p1.music.126.net/a11.jpg");
+  assert.deepEqual(json(followed.artists[0].images), {
+    small: "https://p1.music.126.net/a11.jpg?param=256y256",
+    medium: "https://p1.music.126.net/a11.jpg?param=512y512",
+    large: "https://p1.music.126.net/a11.jpg?param=1024y1024",
+  });
+  // 没有头像的不带 images
+  assert.equal(followed.artists[1].images, undefined);
+
+  const page = await r.plugin.artist({ id: "11" });
+  assert.deepEqual(json(page.artist.images), {
+    small: "https://p1.music.126.net/a11.jpg?param=256y256",
+    medium: "https://p1.music.126.net/a11.jpg?param=512y512",
+    large: "https://p1.music.126.net/a11.jpg?param=1024y1024",
+  });
+});
+
+test("旧版直接存字符串的头像升级后不被抹掉：迁成 { url, at } 并直接命中", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = likedReply(1);
   r.store.set("libraryAvatars:42", {
-    1036: { url: "https://p1.music.126.net/seeded-1036.jpg", at },
-    1037: { url: "https://p1.music.126.net/seeded-1037.jpg", at },
-    1038: { url: "https://p1.music.126.net/seeded-1038.jpg", at },
+    11: "https://p1.music.126.net/legacy-11.jpg",
+    22: "https://p1.music.126.net/legacy-22.jpg",
   });
 
-  release();
-  await round;
-  // 39 → 45 → 51 → 57：第 11 批开始时只剩 3 个额度，只发 3 个，整轮恰好 60 个请求。
-  assert.equal(avatarCalls(r).length, 60);
+  const page = await r.plugin.library({ kind: "artists", offset: 0 });
+  // 旧条目直接命中，不该为它们再发头像请求。
+  assert.equal(avatarCalls(r).length, 0);
+  assert.equal(page.artists[0].imageUrl, "https://p1.music.126.net/legacy-11.jpg?param=176y176");
+  assert.equal(page.artists[1].imageUrl, "https://p1.music.126.net/legacy-22.jpg?param=176y176");
+
+  const cached = r.store.get("libraryAvatars:42");
+  assert.equal(typeof cached[11], "object");
+  assert.equal(cached[11].url, "https://p1.music.126.net/legacy-11.jpg");
+  assert.ok(cached[11].at > 0);
+  assert.equal(cached[22].url, "https://p1.music.126.net/legacy-22.jpg");
+});
+
+test("接口返回默认占位图时按无头像处理：落盘空串，不再重取", async () => {
+  const r = await runtime();
+  login(r);
+  const base = likedReply(1);
+  r.env.reply = (p, url) => {
+    if (url.endsWith("/eapi/artist/head/info/get")) {
+      return { code: 200, data: { artist: { id: Number(p.id), name: "名字", avatar: "http://p1.music.126.net/VnZiScyynLG7atLIZ2YPkw==/18686200114669622.jpg" } } };
+    }
+    return base(p, url);
+  };
+
+  const page = await r.plugin.library({ kind: "artists", offset: 0 });
+  assert.equal(page.artists[0].imageUrl, "");
+  assert.equal(page.artists[1].imageUrl, "");
+  assert.equal(r.store.get("libraryAvatars:42")["11"].url, "");
+
+  // 确认无头像后不再重取。
+  await r.plugin.library({ kind: "artists", offset: 0 });
+  assert.equal(avatarCalls(r).length, 2);
+});
+
+test("持久缓存里已存的默认占位图会被丢弃并重新取", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = likedReply(1);
+  r.store.set("libraryAvatars:42", {
+    11: { url: "https://p1.music.126.net/VnZiScyynLG7atLIZ2YPkw==/18686200114669622.jpg", at: Date.now() },
+  });
+
+  const page = await r.plugin.library({ kind: "artists", offset: 0 });
+  assert.deepEqual(json(avatarCalls(r).map((q) => q.payload.id)), ["11", "22"]);
+  assert.equal(page.artists[0].imageUrl, "https://p1.music.126.net/avatar-11.jpg?param=176y176");
+});
+
+test("头像请求带 5 秒超时：卡住的请求不会把整次调用拖过宿主的 30 秒", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = likedReply(1);
+
+  await r.plugin.library({ kind: "artists", offset: 0 });
+  assert.equal(avatarCalls(r).length, 2);
+  // 两个头像请求各带 5 秒超时；去掉它就会退回 api 的默认 20 秒，整次调用可能踩宿主 30 秒。
+  assert.equal(r.env.timeouts.filter((ms) => ms === 5000).length, 2);
 });

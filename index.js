@@ -190,7 +190,7 @@ export async function artist({ id: value }) {
     api(`/api/v1/artist/${artistId}`),
     api(`/api/artist/albums/${artistId}`, { limit: 100, offset: 0, total: true }),
   ]);
-  return { artist: model.artist(j.artist), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
+  return { artist: withImages(model.artist(j.artist)), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
 }
 
 async function dailyTracks() {
@@ -395,6 +395,29 @@ export async function isLiked({ ids = [] }) {
   return Object.fromEntries(ids.map((x) => [x, set.has(String(x))]));
 }
 
+// 3.2.0 按 images 选尺寸（画 ≤256 用 small、≤512 用 medium，更大用 large），imageUrl 只当键：
+// 只给 imageUrl 时 App 会去下原图——又慢又拿不到方形缩略。
+const AVATAR_TIERS = { small: 256, medium: 512, large: 1024 };
+
+function sizedImages(url) {
+  if (!url) return undefined;
+  const at = (px) => `${url}${url.includes("?") ? "&" : "?"}param=${px}y${px}`;
+  return { small: at(AVATAR_TIERS.small), medium: at(AVATAR_TIERS.medium), large: at(AVATAR_TIERS.large) };
+}
+
+function withImages(artist) {
+  const images = sizedImages(artist.imageUrl);
+  return images ? { ...artist, images } : artist;
+}
+
+// 3.2.0 起 App 的艺人标签只展示关注艺人，不再请求 library({ kind: "artists" })。
+export async function followedArtists({ offset = 0, limit = 50 } = {}) {
+  requireAccount();
+  const j = await api("/api/artist/sublist", { offset, limit, total: true });
+  const artists = (Array.isArray(j.data) ? j.data : []).map((x) => withImages(model.artist(x)));
+  return { artists, more: Boolean(j.more) && artists.length > 0 };
+}
+
 // 导出 library 后，App 音乐库的三个标签都改走这里：tracks/albums 复用喜欢与收藏专辑的数据，
 // artists 聚合出带真实头像的艺人列表，替代 App 侧拿歌曲专辑封面凑数的兜底。
 export async function library({ kind = "tracks", offset = 0 }) {
@@ -413,10 +436,19 @@ export async function library({ kind = "tracks", offset = 0 }) {
 // 聚合出的艺人头像来自官方客户端的轻量详情接口：只取名字和头像，
 // 不像 /api/v1/artist/{id} 会连带拉热门歌曲和上百张专辑。
 const AVATAR_ORIGIN = "https://interface3.music.163.com";
-const AVATAR_CONCURRENCY = 6;
-// 一轮刷新（从 offset 0 起、App 连续翻完所有页的一串调用）最多发出的头像请求数；
-// 内存命中、在飞 join、持久命中都不占预算。
-const AVATAR_BUDGET = 60;
+const AVATAR_CONCURRENCY = 10;
+// 一次刷新（从 offset 0 起、App 连续翻完所有页的一串调用）要把整张艺人表的头像补齐：
+// 填不完的艺人会被 App 退化成「第一首提到它的歌的封面」，同一张专辑的艺人就撞图。
+// 所以不设请求数预算（持久缓存装不下的部分本来就该重取），只用时间兜底。
+// 宿主的调用超时是 30 秒，超时插件会被停用：整次调用从进入 libraryArtists 起算，
+// 头像补全最多再花这么久（外加一批在飞请求的时间），剩下的留给下一次刷新。
+const AVATAR_TIME_BUDGET_MS = 12 * 1000;
+// 单个头像请求的超时：轻量接口，5 秒足够；卡住的请求不能把整次调用拖过宿主超时。
+const AVATAR_REQUEST_TIMEOUT_MS = 5000;
+// 网易云给没有头像的艺人返回同一张默认图（真机上 30 个艺人共用它）：当真实头像缓存会让
+// 几十个艺人撞成同一张图，按「确认无头像」处理，交给 App 用自己的封面兜底。
+const AVATAR_PLACEHOLDER = "/18686200114669622.jpg";
+const isAvatarPlaceholder = (url) => url.includes(AVATAR_PLACEHOLDER);
 // 头像缓存按写入时间过期：官方客户端的磁盘缓存同样带最长保留时间，避免永久留着旧头像。
 const AVATAR_TTL = 7 * 24 * 60 * 60 * 1000;
 // 持久缓存条目上限，超出按写入时间淘汰最旧的（对齐官方缓存的容量上限）。
@@ -451,21 +483,35 @@ function avatarMemoryTrim() {
 }
 
 async function fetchArtistAvatar(artistId) {
-  const j = await api("/api/artist/head/info/get", { id: artistId }, { origin: AVATAR_ORIGIN });
+  const j = await api("/api/artist/head/info/get", { id: artistId }, { origin: AVATAR_ORIGIN, timeoutMs: AVATAR_REQUEST_TIMEOUT_MS });
   const artist = j?.data?.artist;
   // 结构缺失按失败处理（null，不缓存重试），只有确认存在但确实无图才缓存空串。
   if (!artist) return null;
-  return model.image(artist.avatar || artist.cover || "");
+  const url = model.image(artist.avatar || artist.cover || "");
+  return isAvatarPlaceholder(url) ? "" : url;
 }
 
-// 持久缓存：{ id: { url, at } }。过期条目和旧版直接存字符串的条目一律当作没有，下次刷新重新取。
+// 旧版把头像直接存成字符串。升级后第一次刷新时迁成 { url, at }：不迁的话 readAvatarCache
+// 会把它们当无效，writeAvatarCache 整键覆盖时就把用户已经攒下的头像全抹了。
+function migrateAvatarCache(storeKey) {
+  const raw = host.storage.get(storeKey) || {};
+  const legacy = Object.entries(raw).filter(([, value]) => typeof value === "string");
+  if (!legacy.length) return;
+  const now = Date.now();
+  const next = { ...raw };
+  for (const [artistId, url] of legacy) next[artistId] = { url, at: now };
+  host.storage.set(storeKey, next);
+}
+
+// 持久缓存：{ id: { url, at } }。过期条目当作没有，下次刷新重新取。
 function readAvatarCache(storeKey) {
   const raw = host.storage.get(storeKey) || {};
   const now = Date.now();
   const cache = {};
   for (const [artistId, value] of Object.entries(raw)) {
     const at = Number(value?.at) || 0;
-    if (value && typeof value === "object" && typeof value.url === "string" && now - at < AVATAR_TTL) {
+    if (value && typeof value === "object" && typeof value.url === "string" && now - at < AVATAR_TTL
+      && !isAvatarPlaceholder(value.url)) {
       cache[artistId] = { url: value.url, at };
     }
   }
@@ -477,12 +523,12 @@ function writeAvatarCache(storeKey, cache) {
   host.storage.set(storeKey, Object.fromEntries(kept));
 }
 
-// 返回 { url, at }、null（失败）或 undefined（本轮预算已用完，留给下一轮）。
+// 返回 { url, at } 或 null（失败，不写缓存、下次刷新重试）。
 async function resolveAvatar(artistId, round, persisted) {
   const entry = avatarMemoryGet(artistId);
   if (entry && entry.url !== null) return { url: entry.url, at: entry.at };
   if (entry) {
-    // 在飞：join 同一个请求，不占预算。先记「本轮已试」，失败后同轮不会再发。
+    // 在飞：join 同一个请求，不重复发。先记「本轮已试」，失败后同轮不会再发。
     round.attempted.add(artistId);
     const result = await entry.promise;
     return result;
@@ -493,7 +539,6 @@ async function resolveAvatar(artistId, round, persisted) {
     avatarCache.set(artistId, { promise: null, url: hit.url, at: hit.at, written: true });
     return { url: hit.url, at: hit.at };
   }
-  if (round.spent >= AVATAR_BUDGET) return undefined;
   const created = { promise: null, url: null, at: 0, written: false };
   created.promise = fetchArtistAvatar(artistId).catch(() => null).then((url) => {
     if (url === null) { avatarCache.delete(artistId); return null; }
@@ -502,38 +547,37 @@ async function resolveAvatar(artistId, round, persisted) {
     return { url, at: created.at };
   });
   avatarCache.set(artistId, created);
-  round.spent++;
   round.attempted.add(artistId);
   const result = await created.promise;
   return result;
 }
 
 // 头像持久缓存按账号隔离；空串表示已确认无头像。请求失败不写缓存，下次刷新资料库时重试。
-// state 是本会话的聚合条目：预算、已试、失败记录、我们填过的艺人都在它上面。
-async function fillAvatars(userId, artists, state) {
+// state 是本会话的聚合条目：已试、失败记录、我们填过的艺人都在它上面。
+async function fillAvatars(userId, artists, state, deadline) {
   // 本次调用钉住开始时的轮次：期间 offset 0 或红心重建重置了轮次，也不会把记账写到新轮次上。
   const round = state.round;
   const storeKey = `libraryAvatars:${userId}`;
+  migrateAvatarCache(storeKey);
   const persisted = readAvatarCache(storeKey);
   // 没有头像的照常补；我们填过、但持久条目已过期的也要重取（imageUrl 留着旧的，失败时显示不变）。
   const candidates = artists.filter((a) => a.id && !(a.id in persisted) && !round.attempted.has(a.id)
     && (!a.imageUrl || state.filled.has(a.id)));
-  // 失败过的排到最后：头部艺人持续失败时，预算先给还没试过的，不让它们挡住尾部。
+  // 失败过的排到最后：头部艺人持续失败时，超时前先给还没试过的，不让它们挡住尾部。
   const ordered = [
     ...candidates.filter((a) => !state.failed.has(a.id)),
     ...candidates.filter((a) => state.failed.has(a.id)),
   ];
   const results = new Map();
   for (let i = 0; i < ordered.length; i += AVATAR_CONCURRENCY) {
-    // 预算用完就停：剩下的留给下一轮。重叠轮次里本轮可能少显示几个别的轮次已取回的头像，下一轮补上。
-    if (round.spent >= AVATAR_BUDGET) break;
+    // 超时就停：剩下的留给下一次刷新。重叠轮次里本轮可能少显示几个别的轮次已取回的头像，下一次补上。
+    if (Date.now() >= deadline) break;
     const batch = ordered.slice(i, i + AVATAR_CONCURRENCY);
     // 每批重读持久缓存：别的轮次可能刚落盘，命中就不再发请求。
     const view = readAvatarCache(storeKey);
     const values = await Promise.all(batch.map((a) => resolveAvatar(a.id, round, view)));
     for (let k = 0; k < batch.length; k++) {
       const value = values[k];
-      if (value === undefined) continue;
       if (value === null) { state.failed.add(batch[k].id); continue; }
       state.failed.delete(batch[k].id);
       results.set(batch[k].id, { url: value.url, at: value.at });
@@ -560,13 +604,13 @@ async function fillAvatars(userId, artists, state) {
   avatarMemoryTrim();
 }
 
-// 按会话的聚合条目：聚合结果、我们填过的艺人、失败记录、本轮预算。
+// 按会话的聚合条目：聚合结果、我们填过的艺人、失败记录、本轮已试。
 const artistListCache = new Map();
 
 function artistListEntry(sessionKey) {
   let state = artistListCache.get(sessionKey);
   if (!state) {
-    state = { sig: "", artists: [], filled: new Set(), failed: new Set(), round: { spent: 0, attempted: new Set() }, usedAt: 0 };
+    state = { sig: "", artists: [], filled: new Set(), failed: new Set(), round: { attempted: new Set() }, usedAt: 0 };
     artistListCache.set(sessionKey, state);
   }
   state.usedAt = Date.now();
@@ -579,6 +623,8 @@ function artistListEntry(sessionKey) {
 
 async function libraryArtists(isRoundStart) {
   const user = requireAccount();
+  // 整次调用的时间上限从这儿起算：红心快照和补歌曲详情也要花时间。
+  const deadline = Date.now() + AVATAR_TIME_BUDGET_MS;
   const snapshot = await likedSnapshot(false);
   const entries = snapshot.entries;
   // 完整有序 id 串：只看长度和首尾会漏掉中间换歌，艺人页就停在旧聚合上。
@@ -608,11 +654,11 @@ async function libraryArtists(isRoundStart) {
     state.filled = new Set();
     rebuilt = true;
   }
-  // offset 0 或红心快照变了就是新一轮：预算与「本轮已试」重置，失败记录跨轮保留。
-  if (isRoundStart || rebuilt) state.round = { spent: 0, attempted: new Set() };
+  // offset 0 或红心快照变了就是新一轮：「本轮已试」重置，失败记录跨轮保留。
+  if (isRoundStart || rebuilt) state.round = { attempted: new Set() };
   // 钉住本次调用的聚合数组：期间同会话重建换了数组，也填自己这份、返回自己这份。
   const artists = state.artists;
-  await fillAvatars(user.id, artists, state);
+  await fillAvatars(user.id, artists, state, deadline);
   return artists;
 }
 
@@ -1349,9 +1395,48 @@ const worthReporting = (durationMs, playedMs) => {
   return playedMs >= Math.min(durationMs / 2, LONG_TRACK_MS);
 };
 
-export async function playEnded({ track, played } = {}) {
+// 播放上报要同时兼容两个宿主：3.1.1 只调 scrobble（宿主在计数门槛时调用），3.2.0 还会调
+// playEnded（整遍实际听过的秒数）。两个都导出；一旦见过 playEnded 就说明宿主支持它，之后
+// 只走 playEnded，让时长按整遍算。状态只在内存里，不落盘——降级到 3.1.1 时新进程从零
+// 开始，scrobble 照常上报。
+//
+// 3.2.0 给每个 op 各起一个 goroutine，谁先到、谁还在上报途中都不确定，所以同一遍只能报
+// 一次这件事不能靠到达顺序：宿主给同一遍的 scrobble 和 playEnded 传同一个 startedAt
+// （重播会换新值），按「歌曲 + startedAt」记住这一遍的上报，另一个 op 等它的结果——
+// 成功就不重复报，失败就由它补报。
+const PLAY_RECORDS = 8;
+const plays = new Map();
+const playKey = (songId, startedAt) => `${songId}@${startedAt}`;
+// 只留最近几遍：晚到的另一个 op 仍认得出自己这一遍，内存也不涨。
+const remember = (key, flight) => {
+  plays.set(key, flight);
+  while (plays.size > PLAY_RECORDS) plays.delete(plays.keys().next().value);
+};
+let playEndedSeen = false;
+
+export async function scrobble({ track, startedAt, played } = {}) {
+  if (playEndedSeen) return;
   const songId = reportable(track);
   if (!songId) return;
+  const seconds = Math.max(1, Math.round((Number(played) || 0) / 1000));
+  const flight = report([{
+    action: "play",
+    json: {
+      download: 0, end: "playend", id: Number(songId), sourceId: "", time: seconds,
+      type: "song", wifi: 0, source: "list", mainsite: "1", mainsiteWeb: "1", content: "id=",
+    },
+  }]).catch(() => false);
+  remember(playKey(songId, startedAt), flight);
+  await flight;
+}
+
+export async function playEnded({ track, startedAt, played } = {}) {
+  playEndedSeen = true;
+  const songId = reportable(track);
+  if (!songId) return;
+  // 这一遍的 scrobble 还在上报或已经报过：等它的结果，成功就不再报，失败由这里补报。
+  const flight = plays.get(playKey(songId, startedAt));
+  if (flight && await flight) return;
   const duration = Number(track?.duration) || 0;
   const listened = Number(played) || 0;
   if (!worthReporting(duration, listened)) return;
