@@ -1,7 +1,7 @@
 import { t } from "./i18n.js";
 
 const sid = (x) => x == null ? "" : String(x);
-export const image = (x) => String(x || "").replace(/^http:\/\//, "https://");
+const image = (x) => String(x || "").replace(/^http:\/\//, "https://");
 const date = (x) => x > 0 ? new Date(x).toISOString().slice(0, 10) : "";
 
 export function timestamp(x) {
