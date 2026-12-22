@@ -27,11 +27,12 @@ for (const item of manifest.settings || []) {
 
 async function runtime(language = "en") {
   const store = new Map();
-  const prompts = [], requests = [];
+  const prompts = [], requests = [], openedURLs = [];
   let payload;
   const env = { language, status: 200, body: null, settings: {} };
   const context = vm.createContext({
     URL, URLSearchParams, AbortSignal, console,
+    Date: class extends Date { static now() { return env.now ?? Date.now(); } },
     setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 1)),
     host: {
       setting: (key) => env.settings[key] ?? "",
@@ -39,6 +40,7 @@ async function runtime(language = "en") {
       storage: { get: (key) => store.get(key), set: (key, value) => store.set(key, value), remove: (key) => store.delete(key) },
       crypto: { md5: () => "fixture", aesEcbEncrypt: (_, text) => { payload = JSON.parse(text.split("-36cd479b6b5-")[1]); return "fixture"; } },
       signInPrompt: (value = {}) => prompts.push(value),
+      openURL: (url) => openedURLs.push(url),
     },
     fetch: async (url) => {
       requests.push({ url, payload });
@@ -58,7 +60,7 @@ async function runtime(language = "en") {
   const main = load(path.join(root, "index.js"));
   await main.link((specifier, ref) => load(path.resolve(path.dirname(ref.identifier), specifier)));
   await main.evaluate();
-  return { env, store, prompts, requests, plugin: main.namespace, models: modules.get(path.join(root, "models.js")).namespace, i18n: modules.get(path.join(root, "i18n.js")).namespace };
+  return { env, store, prompts, requests, openedURLs, plugin: main.namespace, models: modules.get(path.join(root, "models.js")).namespace, i18n: modules.get(path.join(root, "i18n.js")).namespace };
 }
 
 test("添加到歌单使用原始歌曲编号，且不会重复发送同一编号", async () => {
@@ -247,11 +249,21 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
     if (payload.limit === 50) return { code: 200, data: { list: [{ data: track(5, "最近一") }] } };
     return { code: 200, data: { dailySongs: [track(1, "日推一"), track(2, "日推二")] } };
   };
+  r.env.now = Date.parse("2026-12-19T15:59:59Z");
   const home = await r.plugin.home();
   const modes = home.sections.find((s) => s.style === "modes").modes;
   // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 最近播放 / 私人漫游
   assert.equal(modes.length, 6);
   assert.equal(modes[0].tracks.map((t) => t.id).join(","), "1,2");
+  assert.equal(modes[0].playlist, "daily-recommendations-2026-12-19");
+  const daily = await r.plugin.playlist({ id: modes[0].playlist });
+  assert.equal(daily.id, modes[0].playlist);
+  assert.equal(daily.name, "每日推荐");
+  assert.equal(daily.fixed, true);
+  assert.equal(daily.mine, false);
+  assert.equal(daily.trackCount, 2);
+  assert.equal(daily.tracks.map((t) => t.id).join(","), "1,2");
+  assert.ok(r.requests.at(-1).url.endsWith("/eapi/v3/discovery/recommend/songs"));
   assert.equal(modes[1].playlist, "77");
   assert.equal(modes[2].station, "heartbeat");
   assert.equal(modes[3].playlist, "7");
@@ -262,6 +274,10 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   assert.equal(home.sections.find((s) => s.style === "shelf").playlists.map((p) => p.id).join(","), "88");
   // 有日推大卡时不再重复放每日推荐链接
   assert.ok(!home.sections.some((s) => s.links?.some((l) => l.page === "daily")));
+  // 北京时间跨日后，刷新首页必须引用新的详情缓存键。
+  r.env.now += 1000;
+  const nextHome = await r.plugin.home();
+  assert.equal(nextHome.sections.find((s) => s.style === "modes").modes[0].playlist, "daily-recommendations-2026-12-20");
 });
 
 test("九种语言覆盖全部文案，动态占位符保持一致", () => {
@@ -1102,3 +1118,209 @@ test("私人漫游电台不需要 seed，未登录报错", async () => {
   const guest = await runtime("zh-CN");
   await assert.rejects(guest.plugin.station({ id: "roam" }), (e) => e.code === "signIn");
 });
+
+const playLog = (runtime) => {
+  const payload = runtime.requests.at(-1)?.payload;
+  assert.ok(payload, "应该发出了播放上报请求");
+  return JSON.parse(payload.logs).find((entry) => entry.action === "play");
+};
+
+const signedIn = async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  const track = (id, duration) => ({ id, name: "fixture", duration, source: "netease" });
+  return { r, track };
+};
+
+test("播放上报：长曲听满 4 分钟才计，time 用实际收听秒数", async () => {
+  const { r, track } = await signedIn();
+  const long = track("9", 20 * 60 * 1000);
+  await r.plugin.playEnded({ track: long, played: 239000 });
+  assert.equal(r.requests.length, 0);
+  await r.plugin.playEnded({ track: long, played: 245000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 245);
+  assert.equal(playLog(r).json.end, "playend");
+});
+
+test("播放上报：短曲按半首计，跳过的不足门槛不报", async () => {
+  const { r, track } = await signedIn();
+  const short = track("10", 40000);
+  await r.plugin.playEnded({ track: short, played: 8000 });
+  assert.equal(r.requests.length, 0);
+  await r.plugin.playEnded({ track: short, played: 25000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 25);
+});
+
+test("播放上报：拖回开头重听照实上报，不按曲长截断", async () => {
+  const { r, track } = await signedIn();
+  await r.plugin.playEnded({ track: track("11", 180000), played: 300000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 300);
+});
+
+test("播放上报：未登录或非本音源不上报", async () => {
+  const r = await runtime("zh-CN");
+  await r.plugin.playEnded({ track: { id: "12", duration: 200000, source: "netease" }, played: 120000 });
+  assert.equal(r.requests.length, 0);
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  await r.plugin.playEnded({ track: { id: "12", duration: 200000, source: "local" }, played: 120000 });
+  await r.plugin.playEnded({ track: { id: "abc", duration: 200000, source: "netease" }, played: 120000 });
+  assert.equal(r.requests.length, 0);
+});
+
+test("播放上报：曲长短于 30 秒不计，正好 30 秒按半首计", async () => {
+  const { r, track } = await signedIn();
+  const twentyNine = track("13", 29000);
+  await r.plugin.playEnded({ track: twentyNine, played: 29000 });
+  assert.equal(r.requests.length, 0);
+  const thirty = track("14", 30000);
+  await r.plugin.playEnded({ track: thirty, played: 14000 });
+  assert.equal(r.requests.length, 0);
+  await r.plugin.playEnded({ track: thirty, played: 15000 });
+  assert.equal(r.requests.length, 1);
+  assert.equal(playLog(r).json.time, 15);
+});
+
+test("歌曲菜单可复制公开网页链接，不登录、不打开网页，也不请求网络", async () => {
+  const r = await runtime("en");
+  const track = { id: "9007199254740993", source: "netease", url: "https://example.invalid/private" };
+  const items = r.plugin.trackMenu({ track });
+  assert.equal(items.find((item) => item.id === "copy-song-link")?.title, "Copy song link");
+  assert.ok(items.some((item) => item.id === "heartbeat"));
+  assert.ok(items.some((item) => item.id === "open-netease"));
+  const expected = "https://music.163.com/song?id=9007199254740993";
+  assert.deepEqual({ ...r.plugin.menuAction({ id: "copy-song-link", track }) }, { copy: expected });
+  assert.deepEqual(r.openedURLs, []);
+  assert.equal(r.requests.length, 0);
+  assert.deepEqual({ ...r.plugin.menuAction({ id: "open-netease", track }) }, {});
+  assert.deepEqual(r.openedURLs, [expected]);
+});
+
+test("无有效歌曲编号或非网易云音源时不提供复制链接", async () => {
+  const r = await runtime("zh-CN");
+  for (const track of [undefined, { id: "0" }, { id: "11&foo=1" }, { id: "11", source: "local" }]) {
+    assert.ok(!r.plugin.trackMenu({ track }).some((item) => item.id === "copy-song-link"));
+    assert.throws(() => r.plugin.menuAction({ id: "copy-song-link", track }), (e) => e.code === "unavailable");
+  }
+  assert.equal(r.openedURLs.length, 0);
+  assert.equal(r.requests.length, 0);
+});
+
+test("每日推荐详情未登录时不请求数据，且虚拟歌单不能加歌或删歌", async () => {
+  const r = await runtime("zh-CN");
+  const id = "daily-recommendations-2026-12-20";
+  await assert.rejects(r.plugin.playlist({ id }), (e) => e.code === "signIn");
+  assert.equal(r.requests.length, 0);
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  await assert.rejects(r.plugin.addToPlaylist({ id, trackIds: ["11"] }), (e) => e.code === "unavailable");
+  await assert.rejects(r.plugin.removeFromPlaylist({ id, trackIds: ["11"] }), (e) => e.code === "unavailable");
+  assert.equal(r.requests.length, 0);
+});
+
+test("每日推荐为空时仍返回只读详情，旧入口仍使用推荐接口", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.body = { code: 200, data: { dailySongs: [] } };
+  const detail = await r.plugin.playlist({ id: "daily-recommendations-2026-12-20" });
+  assert.ok(detail.fixed);
+  assert.equal(detail.trackCount, 0);
+  assert.equal(detail.tracks.length, 0);
+  const page = await r.plugin.browse({ page: "daily" });
+  assert.equal(page.sections[0].tracks.length, 0);
+  assert.equal(r.requests.length, 2);
+  assert.ok(r.requests.every((q) => q.url.endsWith("/eapi/v3/discovery/recommend/songs")));
+});
+
+test("专辑详情按当前账号读取单张专辑的收藏布尔值", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/album/detail/dynamic")) {
+      assert.equal(payload.id, "9");
+      return { code: 200, isSub: r.store.get("account").id === "42" };
+    }
+    assert.ok(url.endsWith("/eapi/v1/album/9"));
+    return { code: 200, album: { id: 9, name: "专辑" }, songs: [{ id: 90, name: "歌曲" }] };
+  };
+  const saved = await r.plugin.album({ id: "9" });
+  assert.equal(saved.album.saved, true);
+  assert.equal(saved.tracks[0].id, "90");
+  assert.equal(r.requests.length, 2);
+  r.store.set("cookies", { MUSIC_U: "other-fixture-session" });
+  r.store.set("account", { id: "43" });
+  r.store.set("sessionEpoch", 1);
+  assert.equal((await r.plugin.album({ id: "9" })).album.saved, false);
+  assert.equal(r.requests.length, 4);
+  assert.ok(!r.requests.some(({ url }) => url.includes("/sublist")));
+});
+
+test("专辑详情未登录不读收藏，状态失败或非布尔值时仍返回曲目", async () => {
+  const r = await runtime("zh-CN");
+  let status = { code: 503 };
+  r.env.reply = (_, url) => url.endsWith("/eapi/album/detail/dynamic")
+    ? status : { code: 200, album: { id: 9, name: "专辑" }, songs: [{ id: 90, name: "歌曲" }] };
+  const guest = await r.plugin.album({ id: "9" });
+  assert.equal(r.requests.length, 1);
+  assert.ok(!Object.hasOwn(guest.album, "saved"));
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  for (const reply of [{ code: 503 }, { code: 200 }, { code: 200, isSub: "false" }]) {
+    status = reply;
+    const detail = await r.plugin.album({ id: "9" });
+    assert.ok(!Object.hasOwn(detail.album, "saved"));
+    assert.equal(detail.tracks[0].id, "90");
+  }
+});
+
+test("读取专辑中切换账号时不沿用上一账号的收藏状态", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.reply = (_, url) => {
+    if (url.endsWith("/eapi/album/detail/dynamic")) {
+      r.store.set("sessionEpoch", 1);
+      r.store.set("account", { id: "43" });
+      return { code: 200, isSub: true };
+    }
+    return { code: 200, album: { id: 9, name: "专辑" }, songs: [] };
+  };
+  assert.ok(!Object.hasOwn((await r.plugin.album({ id: "9" })).album, "saved"));
+});
+
+const cloudCoverA = "https://p1.music.126.net/a.jpg";
+const cloudCoverB = "https://p2.music.126.net/b.jpg";
+for (const [label, fields, expected] of [
+  ["顶层 HTTP 封面优先并转 HTTPS", { cover: cloudCoverA.replace("https:", "http:"), simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverA],
+  ["使用新结构专辑封面", { simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["使用旧结构专辑封面", { simpleSong: { album: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["使用新结构备用封面", { simpleSong: { al: { blurPicUrl: cloudCoverB } } }, cloudCoverB],
+  ["忽略数字封面编号", { cover: 12345, simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["忽略空白封面", { cover: "   ", simpleSong: { al: { picUrl: cloudCoverB } } }, cloudCoverB],
+  ["空 al 不挡住旧结构备用封面", { simpleSong: { al: {}, album: { blurPicUrl: cloudCoverB } } }, cloudCoverB],
+  ["无封面数据时留空", {}, ""],
+  ["拒绝无效链接并继续找封面", { cover: "https://", simpleSong: { al: { picUrl: "file:///a.jpg" }, album: { blurPicUrl: cloudCoverB } } }, cloudCoverB],
+  ["全部候选链接无效时留空", { cover: "0", simpleSong: { al: { blurPicUrl: "file:///a.jpg" } } }, ""],
+]) {
+  test(`云盘封面：${label}`, async () => {
+    const r = await runtime("zh-CN");
+    r.store.set("cookies", { MUSIC_U: "fixture-session" });
+    r.store.set("account", { id: "42" });
+    r.env.body = { code: 200, count: 1, hasMore: false, data: [{
+      ...fields, songId: "900001", simpleSong: { id: 1, noCopyrightRcmd: { type: 1 }, ...fields.simpleSong },
+    }] };
+    const page = await r.plugin.browse({ page: "cloud" });
+    const [track] = page.sections[0].tracks;
+    assert.equal(track.id, "900001");
+    assert.equal(track.unavailable, false);
+    assert.equal(r.requests.length, 1);
+    assert.ok(r.requests[0].url.endsWith("/eapi/v1/cloud/get"));
+    assert.equal(track.album.imageUrl, expected);
+  });
+}

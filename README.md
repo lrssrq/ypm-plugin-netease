@@ -33,8 +33,8 @@ Enable **Hide lyric translations** in Settings → Plugins → NetEase Cloud Mus
 
 Listens made in a third-party player never reach NetEase’s listening history, play counts, or year-end summary. The plugin reports them from inside YesPlayMusic:
 
-- A listening-history entry is written when a track starts; play counts increase once half the track (or four minutes of a longer track) has actually played.
-- Counting follows the player’s rules: tracks under 30 seconds do not count, skipped sections do not count, and each play is reported at most once.
+- A listening-history entry is written when a track starts; when a play ends (finished, skipped, or stopped) the seconds actually listened count toward play counts and listening time.
+- A listen counts under the same rule the player uses: tracks shorter than 30 seconds never count, everything else needs half the track (capped at 4 minutes); when the duration is unknown, 30 seconds of listening counts (the player's old rule differs here). The reported duration is the time actually heard, so seeking does not count, and a play still running when the app quits may be lost.
 - Only this plugin’s tracks are reported. Local files and tracks from other sources are ignored, and nothing is reported while signed out.
 - Reporting uses NetEase’s client log endpoint with the existing session, without storing or uploading anything extra. The endpoint may change at any time; if it stops working, playback is unaffected and only the statistics are lost.
 
