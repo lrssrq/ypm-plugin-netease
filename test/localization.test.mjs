@@ -1193,6 +1193,54 @@ test("退出登录清掉封面缓存，换账号不沿用", async () => {
   assert.ok(!r.store.has("likedCoverAt"));
 });
 
+// 把一次歌单详情响应挂起，模拟「封面请求在途时又收藏或退出登录」的竞态。
+function holdDetail(r) {
+  const base = r.env.reply;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let held = false;
+  r.env.reply = (payload, url) => {
+    if (!held && url.endsWith("/eapi/v6/playlist/detail") && String(payload.id) === "7") {
+      held = true;
+      const body = base(payload, url);
+      return gate.then(() => body);
+    }
+    return base(payload, url);
+  };
+  return { release: () => release(), started: () => held };
+}
+
+async function waitDetailStarted(condition) {
+  for (let i = 0; i < 500 && !condition(); i++) await new Promise((done) => setTimeout(done, 1));
+  assert.ok(condition(), "歌单详情请求应该已经发出");
+}
+
+test("封面请求在途时收藏，晚到的响应不写回旧封面", async () => {
+  const { r, state, card, detailCalls } = await likedCoverRuntime();
+  const hold = holdDetail(r);
+  const pending = card();
+  await waitDetailStarted(hold.started);
+  state.cover = "https://p1.music.126.net/liked-new.jpg";
+  await r.plugin.like({ id: "150617", on: true });
+  hold.release();
+  await pending;
+  assert.ok(!r.store.has("likedCover"), "在途响应不该把刚清掉的封面写回缓存");
+  assert.equal((await card()).imageUrl, state.cover);
+  assert.equal(detailCalls(), 2);
+});
+
+test("封面请求在途时退出登录，晚到的响应不再写缓存", async () => {
+  const { r, card } = await likedCoverRuntime();
+  const hold = holdDetail(r);
+  const pending = card();
+  await waitDetailStarted(hold.started);
+  r.plugin.signOut();
+  hold.release();
+  await pending;
+  assert.ok(!r.store.has("likedCover"));
+  assert.ok(!r.store.has("likedCoverAt"));
+});
+
 const signedIn = async () => {
   const r = await runtime("zh-CN");
   r.store.set("cookies", { MUSIC_U: "fixture-session" });

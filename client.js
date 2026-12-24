@@ -26,9 +26,17 @@ function pairs(text) {
 export function session() { return host.storage.get("cookies") || {}; }
 export function hasSession() { return Boolean(session().MUSIC_U); }
 
+// 封面缓存的失效代次：收藏、退出登录或换账号时递增，在途的封面请求返回后据此放弃写入。
+export function dropLikedCover() {
+  host.storage.set("likedCoverEpoch", (host.storage.get("likedCoverEpoch") || 0) + 1);
+  host.storage.remove("likedCover");
+  host.storage.remove("likedCoverAt");
+}
+
 export function resetSession() {
   host.storage.set("sessionEpoch", (host.storage.get("sessionEpoch") || 0) + 1);
-  for (const key of ["cookies", "account", "likedIds", "likedAt", "likedListId", "likedCover", "likedCoverAt"]) host.storage.remove(key);
+  for (const key of ["cookies", "account", "likedIds", "likedAt", "likedListId"]) host.storage.remove(key);
+  dropLikedCover();
 }
 
 export function requireAccount() {
@@ -161,8 +169,7 @@ export async function verify(cookies = session(), checkCurrent = () => {}) {
     host.storage.remove("likedIds");
     host.storage.remove("likedAt");
     host.storage.remove("likedListId");
-    host.storage.remove("likedCover");
-    host.storage.remove("likedCoverAt");
+    dropLikedCover();
   }
   host.storage.set("account", account);
   return account;
