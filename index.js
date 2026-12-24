@@ -588,12 +588,17 @@ export async function home() {
     const extra = [];
     const account = host.storage.get("account");
     if (account?.id) {
+      // 记下这次取封面的会话：请求在途时切换账号，A 的歌单编号和封面都不能算到 B 头上。
+      const key = sessionKey(account.id);
+      const sameSession = () => sessionKey(currentId()) === key;
       try {
         const listId = await likedPlaylistId(account);
-        if (listId) {
+        if (listId && sameSession()) {
           let cover = "";
           try { cover = await likedCover(listId); } catch (_) { /* 封面拿不到就留空 */ }
-          extra.push({ title: t("我喜欢的音乐"), subtitle: t("从你收藏的歌曲继续"), playlist: listId, imageUrl: cover });
+          if (sameSession()) {
+            extra.push({ title: t("我喜欢的音乐"), subtitle: t("从你收藏的歌曲继续"), playlist: listId, imageUrl: cover });
+          }
         }
       } catch (_) { /* 取不到就不放这一行 */ }
     }
