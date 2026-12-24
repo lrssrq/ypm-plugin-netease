@@ -1,4 +1,4 @@
-import { api, fail, id, hasSession, report, requireAccount, resetSession, verify } from "./client.js";
+import { api, dropLikedCover, fail, id, hasSession, report, requireAccount, resetSession, verify } from "./client.js";
 import * as model from "./models.js";
 import { t } from "./i18n.js";
 
@@ -270,13 +270,19 @@ export async function addToPlaylist({ id: value, trackIds = [] }) {
   });
 }
 
-// 「我喜欢的音乐」歌单封面；只在第一次需要时取一次。
+// 「我喜欢的音乐」歌单封面跟着最新收藏的歌走，按收藏列表的 5 分钟节奏过期；
+// 永久缓存会让换歌后的首页一直显示过去的封面。
 async function likedCover(listId) {
   const cached = host.storage.get("likedCover");
-  if (typeof cached === "string") return cached;
+  if (typeof cached === "string" && Date.now() - (host.storage.get("likedCoverAt") || 0) < LIKED_PAGE_TTL) return cached;
+  // 记下请求发出时的失效代次：期间收藏或退出登录，这份响应就不该再进缓存。
+  const epoch = host.storage.get("likedCoverEpoch") || 0;
   const j = await api("/api/v6/playlist/detail", { id: listId, n: 0, s: 0 });
   const cover = String(j.playlist?.coverImgUrl || "");
-  host.storage.set("likedCover", cover);
+  if ((host.storage.get("likedCoverEpoch") || 0) === epoch) {
+    host.storage.set("likedCover", cover);
+    host.storage.set("likedCoverAt", Date.now());
+  }
   return cover;
 }
 
@@ -320,6 +326,8 @@ async function likedPlaylistId(user) {
     if (sessionKey(currentId()) === key) likedPlaylistCache = { key, id: String(stored) };
     return String(stored);
   }
+  // 扫描开始时的失效代次：期间收藏或退出登录，列表里的封面就不要再写回。
+  const epoch = host.storage.get("likedCoverEpoch") || 0;
   for (let offset = 0; offset < 10000; offset += 1000) {
     const j = await api("/api/user/playlist", { uid: user.id, limit: 1000, offset, includeVideo: false });
     const items = j.playlist || [];
@@ -329,8 +337,11 @@ async function likedPlaylistId(user) {
       if (sessionKey(currentId()) === key) {
         likedPlaylistCache = { key, id: value };
         host.storage.set("likedListId", value);
-        // 列表里顺手就有封面，省一次详情请求。
-        if (found.coverImgUrl && !host.storage.get("likedCover")) host.storage.set("likedCover", String(found.coverImgUrl));
+        // 列表里顺手就有封面，省一次详情请求；记下时间，过期后照常重新取。
+        if (found.coverImgUrl && (host.storage.get("likedCoverEpoch") || 0) === epoch) {
+          host.storage.set("likedCover", String(found.coverImgUrl));
+          host.storage.set("likedCoverAt", Date.now());
+        }
       }
       return value;
     }
@@ -437,6 +448,8 @@ export async function like({ id: value, on }) {
   likedCache = null;
   host.storage.remove("likedIds");
   host.storage.remove("likedAt");
+  // 最新收藏会换掉歌单封面：清掉旧值，并让在途的封面请求不再写回。
+  dropLikedCover();
 }
 
 // 心动模式：接着当前歌曲继续推荐。接口只认「我喜欢的音乐」歌单作为上下文，seed 是接着哪首放。
@@ -575,12 +588,17 @@ export async function home() {
     const extra = [];
     const account = host.storage.get("account");
     if (account?.id) {
+      // 记下这次取封面的会话：请求在途时切换账号，A 的歌单编号和封面都不能算到 B 头上。
+      const key = sessionKey(account.id);
+      const sameSession = () => sessionKey(currentId()) === key;
       try {
         const listId = await likedPlaylistId(account);
-        if (listId) {
+        if (listId && sameSession()) {
           let cover = "";
           try { cover = await likedCover(listId); } catch (_) { /* 封面拿不到就留空 */ }
-          extra.push({ title: t("我喜欢的音乐"), subtitle: t("从你收藏的歌曲继续"), playlist: listId, imageUrl: cover });
+          if (sameSession()) {
+            extra.push({ title: t("我喜欢的音乐"), subtitle: t("从你收藏的歌曲继续"), playlist: listId, imageUrl: cover });
+          }
         }
       } catch (_) { /* 取不到就不放这一行 */ }
     }
