@@ -1125,6 +1125,74 @@ const playLog = (runtime) => {
   return JSON.parse(payload.logs).find((entry) => entry.action === "play");
 };
 
+// 「我喜欢的音乐」封面跟着最新收藏的歌走：缓存要能过期，收藏新歌后立刻失效。
+function likedCoverFixture(r) {
+  const state = { cover: "https://p1.music.126.net/liked-old.jpg" };
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/homepage/block/page")) return { code: 200, data: { blocks: [] } };
+    if (url.endsWith("/eapi/toplist/detail")) return { code: 200, list: [] };
+    if (url.endsWith("/eapi/play-record/song/list")) return { code: 200, data: { list: [] } };
+    if (url.endsWith("/eapi/radio/like")) return { code: 200 };
+    if (payload.limit === 24) return { code: 200, result: [] };
+    if (payload.uid === "42") return { code: 200, playlist: [{ id: 7, specialType: 5, creator: { userId: 42 } }] };
+    if (String(payload.id) === "7") return { code: 200, playlist: { id: 7, specialType: 5, coverImgUrl: state.cover } };
+    return { code: 200, data: { dailySongs: [] } };
+  };
+  const card = async () => {
+    const home = await r.plugin.home();
+    return home.sections.find((s) => s.style === "modes").modes.find((m) => m.playlist === "7");
+  };
+  const detailCalls = () => r.requests
+    .filter((q) => String(q.url).endsWith("/eapi/v6/playlist/detail") && String(q.payload.id) === "7").length;
+  return { state, card, detailCalls };
+}
+
+async function likedCoverRuntime() {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42", name: "测试用户" });
+  return { r, ...likedCoverFixture(r) };
+}
+
+test("「我喜欢的音乐」封面过期后重新取，跟上最新收藏", async () => {
+  const { r, state, card, detailCalls } = await likedCoverRuntime();
+  r.env.now = Date.parse("2026-12-24T00:00:00Z");
+  assert.equal((await card()).imageUrl, state.cover);
+  assert.equal(detailCalls(), 1, "第一次取封面应该请求一次歌单详情");
+
+  // 5 分钟内复用缓存，不再重复请求。
+  r.env.now += 60 * 1000;
+  assert.equal((await card()).imageUrl, state.cover);
+  assert.equal(detailCalls(), 1);
+
+  // 收藏了新歌，线上封面已经换掉：过期后首页要跟着换，而不是一直显示旧封面。
+  state.cover = "https://p1.music.126.net/liked-new.jpg";
+  r.env.now += 6 * 60 * 1000;
+  assert.equal((await card()).imageUrl, state.cover);
+  assert.equal(detailCalls(), 2);
+});
+
+test("收藏或取消收藏后首页封面立即失效", async () => {
+  const { r, state, card, detailCalls } = await likedCoverRuntime();
+  r.env.now = Date.parse("2026-12-24T00:00:00Z");
+  assert.equal((await card()).imageUrl, state.cover);
+  assert.equal(detailCalls(), 1);
+
+  state.cover = "https://p1.music.126.net/liked-new.jpg";
+  await r.plugin.like({ id: "150617", on: true });
+  assert.equal((await card()).imageUrl, state.cover, "刚收藏完不该等缓存过期");
+  assert.equal(detailCalls(), 2);
+});
+
+test("退出登录清掉封面缓存，换账号不沿用", async () => {
+  const { r, card } = await likedCoverRuntime();
+  await card();
+  assert.ok(r.store.has("likedCover"));
+  r.plugin.signOut();
+  assert.ok(!r.store.has("likedCover"));
+  assert.ok(!r.store.has("likedCoverAt"));
+});
+
 const signedIn = async () => {
   const r = await runtime("zh-CN");
   r.store.set("cookies", { MUSIC_U: "fixture-session" });

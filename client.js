@@ -28,7 +28,7 @@ export function hasSession() { return Boolean(session().MUSIC_U); }
 
 export function resetSession() {
   host.storage.set("sessionEpoch", (host.storage.get("sessionEpoch") || 0) + 1);
-  for (const key of ["cookies", "account", "likedIds", "likedAt", "likedListId", "likedCover"]) host.storage.remove(key);
+  for (const key of ["cookies", "account", "likedIds", "likedAt", "likedListId", "likedCover", "likedCoverAt"]) host.storage.remove(key);
 }
 
 export function requireAccount() {
@@ -162,6 +162,7 @@ export async function verify(cookies = session(), checkCurrent = () => {}) {
     host.storage.remove("likedAt");
     host.storage.remove("likedListId");
     host.storage.remove("likedCover");
+    host.storage.remove("likedCoverAt");
   }
   host.storage.set("account", account);
   return account;
