@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Community NetEase Cloud Music source plugin for [YesPlayMusic](https://github.com/qier222/YesPlayMusic) **3.0.0 or later**. This is not an official NetEase plugin.
+Community NetEase Cloud Music source plugin for [YesPlayMusic](https://github.com/qier222/YesPlayMusic) **3.2.0 or later**. This is not an official NetEase plugin.
 
 ## Installation
 
@@ -61,10 +61,10 @@ The plugin uses NetEase client endpoints, which may change or require verificati
 
 ## Development
 
-The plugin runs inside YesPlayMusic without Node.js or external services. To run the standalone translation tests, use Node.js 22 or later:
+The plugin runs inside YesPlayMusic without Node.js or external services. To run the standalone library and localization tests, use Node.js 22 or later:
 
 ```sh
-node --experimental-vm-modules --test test/localization.test.mjs
+node --experimental-vm-modules --test test/library.test.mjs test/localization.test.mjs
 ```
 
 Plugin API: [YesPlayMusic plugin guide](https://github.com/qier222/YesPlayMusic/blob/main/docs/plugins.md). Protocol reference: [NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced).

@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-适用于 [YesPlayMusic](https://github.com/qier222/YesPlayMusic) **3.0.0 及更新版本**的社区网易云音乐源插件，非网易云官方插件。
+适用于 [YesPlayMusic](https://github.com/qier222/YesPlayMusic) **3.2.0 及更新版本**的社区网易云音乐源插件，非网易云官方插件。
 
 ## 安装
 
@@ -61,10 +61,10 @@
 
 ## 开发
 
-插件在 YesPlayMusic 内运行，无需 Node.js 或额外服务。如需运行独立的翻译测试，请使用 Node.js 22 或更新版本：
+插件在 YesPlayMusic 内运行，无需 Node.js 或额外服务。如需运行独立的资料库和本地化测试，请使用 Node.js 22 或更新版本：
 
 ```sh
-node --experimental-vm-modules --test test/localization.test.mjs
+node --experimental-vm-modules --test test/library.test.mjs test/localization.test.mjs
 ```
 
 插件接口参考 [YesPlayMusic 插件开发指南](https://github.com/qier222/YesPlayMusic/blob/main/docs/plugins.md)，协议字段参考 [NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)。
