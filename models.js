@@ -17,6 +17,15 @@ export function artist(x = {}) {
   return { id: artistId === "0" ? "" : artistId, name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
 }
 
+// YPM 3.2.0 picks square thumbnail tiers from images when present; imageUrl
+// remains the original source and is also used as the host's cache key.
+const ARTIST_IMAGE_SIZES = { small: 256, medium: 512, large: 1024 };
+export function withArtistImages(artist) {
+  if (!artist || !artist.imageUrl) return artist;
+  const at = (px) => `${artist.imageUrl}${artist.imageUrl.includes("?") ? "&" : "?"}param=${px}y${px}`;
+  return { ...artist, images: Object.fromEntries(Object.entries(ARTIST_IMAGE_SIZES).map(([tier, px]) => [tier, at(px)])) };
+}
+
 export function album(x = {}) {
   const artists = x.artists || (x.artist ? [x.artist] : []);
   const type = String(x.type || "").toLowerCase();
@@ -39,10 +48,18 @@ export function track(x = {}, privilege = {}) {
 
 export function playlist(x = {}, userId = "") {
   const mine = Boolean(userId) && sid(x.creator?.userId || x.userId) === userId;
+  const rawCount = x.trackCount ?? x.tracks?.length ?? (Array.isArray(x.trackIds) ? x.trackIds.length : null);
+  const count = rawCount == null || rawCount === "" || typeof rawCount === "boolean" ? undefined : Number(rawCount);
+  let remoteVersion = null;
+  for (const key of ["updateTime", "trackUpdateTime", "trackNumberUpdateTime", "version"]) {
+    if (typeof x[key] === "number" && Number.isFinite(x[key])) { remoteVersion = String(x[key]); break; }
+    if (typeof x[key] === "string" && x[key].trim()) { remoteVersion = x[key].trim(); break; }
+  }
   return {
     id: sid(x.id), name: x.name || t("未命名歌单"), imageUrl: image(x.coverImgUrl || x.picUrl),
     description: x.description || "", owner: x.creator?.nickname || "",
-    trackCount: x.trackCount ?? x.tracks?.length ?? 0,
+    ...(count !== undefined && Number.isFinite(count) ? { trackCount: count } : {}),
+    ...(remoteVersion ? { remoteVersion } : {}),
     plays: x.playCount || 0, mine, saved: Boolean(x.subscribed),
     fixed: mine && x.specialType === 5,
   };

@@ -17,7 +17,7 @@
   "navigation": [
     {
       "title": "我的云盘",
-      "page": "cloud"
+      "page": "cloud-v2:?g=0"
     },
     {
       "builtin": "home"

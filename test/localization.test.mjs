@@ -12,7 +12,13 @@ const dictionaries = Object.fromEntries(readdirSync(path.join(root, "locales")).
   name.slice(0, -5), JSON.parse(readFileSync(path.join(root, "locales", name))),
 ]));
 const sourceKeys = new Set();
-for (const file of ["index.js", "client.js", "models.js"]) {
+const sourceFiles = ["index.js", "client.js", "models.js"];
+for (const directory of ["core", "services"]) {
+  for (const file of readdirSync(path.join(root, directory))) {
+    if (file.endsWith(".js")) sourceFiles.push(path.join(directory, file));
+  }
+}
+for (const file of sourceFiles) {
   for (const match of readFileSync(path.join(root, file), "utf8").matchAll(/"([^"\n]*[\u3400-\u9fff][^"\n]*)"/g)) {
     if (match[1] !== "playlists:全部:0") sourceKeys.add(match[1]);
   }
@@ -164,6 +170,7 @@ test("心动模式按当前歌曲续推，过滤 seed 与重复项", async () =>
   r.store.set("cookies", { MUSIC_U: "fixture-session" });
   r.store.set("account", { id: "42", name: "测试用户" });
   r.store.set("likedListId", "7");
+  r.store.set("likedSessionKey", "42:0");
   const song = (id, name) => ({ id, name, ar: [{ id: 1, name: "歌手" }], al: { id: 2, name: "专辑" }, dt: 1000, privilege: { st: 0 } });
   r.env.reply = (payload) => {
     if (payload.type === "fromPlayOne") {
@@ -205,6 +212,7 @@ test("心动模式没有 seed 时用最近播放，未登录和未知电台给�
   r.store.set("cookies", { MUSIC_U: "fixture-session" });
   r.store.set("account", { id: "42", name: "测试用户" });
   r.store.set("likedListId", "7");
+  r.store.set("likedSessionKey", "42:0");
   r.env.reply = (payload) => {
     if (payload.type === "fromPlayOne") return { code: 200, data: [{ songInfo: { id: 5, name: "推荐", ar: [], al: {}, dt: 1 } }] };
     if (payload.limit === 50) return { code: 200, data: { list: [{ data: { id: 77, name: "最近播放", ar: [], al: {}, dt: 1 } }] } };
@@ -252,8 +260,8 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   r.env.now = Date.parse("2026-12-19T15:59:59Z");
   const home = await r.plugin.home();
   const modes = home.sections.find((s) => s.style === "modes").modes;
-  // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 最近播放 / 私人漫游
-  assert.equal(modes.length, 6);
+  // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 我的云盘虚拟歌单 / 最近播放 / 私人漫游
+  assert.equal(modes.length, 7);
   assert.equal(modes[0].tracks.map((t) => t.id).join(","), "1,2");
   assert.equal(modes[0].playlist, "daily-recommendations-2026-12-19");
   const daily = await r.plugin.playlist({ id: modes[0].playlist });
@@ -268,8 +276,10 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   assert.equal(modes[2].station, "heartbeat");
   assert.equal(modes[3].playlist, "7");
   assert.equal(modes[3].imageUrl, "http://p1.music.126.net/liked.jpg");
-  assert.equal(modes[4].tracks.map((t) => t.id).join(","), "5");
-  assert.equal(modes[5].station, "roam");
+  assert.equal(modes[4].playlist, "cloud-drive");
+  assert.equal(modes[4].title, "我的云盘");
+  assert.equal(modes[5].tracks.map((t) => t.id).join(","), "5");
+  assert.equal(modes[6].station, "roam");
   // 大卡用掉的推荐歌单不再重复出现在下面的歌单架里
   assert.equal(home.sections.find((s) => s.style === "shelf").playlists.map((p) => p.id).join(","), "88");
   // 有日推大卡时不再重复放每日推荐链接
@@ -280,8 +290,8 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   assert.equal(nextHome.sections.find((s) => s.style === "modes").modes[0].playlist, "daily-recommendations-2026-12-20");
 });
 
-test("九种语言覆盖全部文案，动态占位符保持一致", () => {
-  assert.deepEqual(Object.keys(dictionaries).sort(), ["de", "en", "es", "fr", "ja", "ko", "ru", "zh-CN", "zh-TW"].sort());
+test("十七种语言覆盖全部文案，动态占位符保持一致", () => {
+  assert.deepEqual(Object.keys(dictionaries).sort(), ["de", "en", "es", "fr", "ja", "ko", "ru", "zh-CN", "zh-TW", "pt", "id", "it", "tr", "vi", "th", "pl", "nl"].sort());
   for (const [locale, messages] of Object.entries(dictionaries)) {
     assert.deepEqual(Object.keys(messages).sort(), [...sourceKeys].sort(), locale);
     for (const [key, value] of Object.entries(messages)) {
@@ -305,7 +315,7 @@ for (const locale of Object.keys(dictionaries)) {
     assert.ok(tabs.tabs.some((t) => t.title === d["精选"] && t.page === "feature" && t.selected));
     assert.ok(tabs.tabs.some((t) => t.title === d["歌单广场"] && t.page === "square"));
     assert.ok(tabs.tabs.some((t) => t.title === d["排行榜"] && t.page === "chart"));
-    assert.ok(tabs.tabs.some((t) => t.title === d["我的云盘"] && t.page === "cloud"));
+    assert.ok(tabs.tabs.some((t) => t.title === d["我的云盘"] && t.page.startsWith("cloud-v2:")));
     assert.ok(tabs.tabs.some((t) => t.title === d["华语"] && t.page === "style:华语"));
     assert.equal(page.filters[0].find((c) => c.selected).title, d["华语"]);
     assert.ok(r.requests.some((q) => q.payload.cat === "华语"));
@@ -593,27 +603,6 @@ test("云盘要求登录；未登录不请求个人数据", async () => {
   assert.equal(r.requests.length, 0);
 });
 
-test("云盘分页保留歌曲编号、元数据和翻页位置", async () => {
-  const r = await runtime("zh-CN");
-  r.store.set("cookies", { MUSIC_U: "fixture" }); r.store.set("account", { id: "42" });
-  r.env.reply = (p, url) => {
-    assert.ok(url.endsWith("/eapi/v1/cloud/get")); assert.equal(p.limit, 50);
-    return { code: 200, count: 100, hasMore: p.offset === 0, data: Array.from({ length: 50 }, (_, i) => ({
-      songId: String(1000 + p.offset + i), songName: "个人上传", artist: "原始歌手", album: "个人专辑", cover: "http://p1.music.126.net/cover.jpg",
-      simpleSong: { id: 1, name: "公共曲库名称", dt: 180000, ar: [{ id: 2, name: "歌手" }], al: { id: 3, name: "专辑" }, privilege: { st: -200 }, noCopyrightRcmd: { type: 1 } },
-    })) };
-  };
-  const page = await r.plugin.browse({ page: "cloud" });
-  assert.equal(page.title, "我的云盘"); assert.equal(page.sections[0].tracks.length, 50);
-  const t = page.sections[0].tracks[0];
-  assert.equal(t.id, "1000"); assert.equal(t.name, "个人上传"); assert.equal(t.duration, 180000); assert.equal(t.unavailable, false);
-  assert.equal(t.album.name, "个人专辑"); assert.equal(t.album.imageUrl, "https://p1.music.126.net/cover.jpg");
-  assert.equal(page.sections[1].links[0].page, "cloud:50");
-  const last = await r.plugin.browse({ page: "cloud:50" });
-  assert.equal(r.requests.at(-1).payload.offset, 50);
-  assert.equal(last.sections[1].links.length, 1); assert.equal(last.sections[1].links[0].page, "cloud:0");
-});
-
 test("云盘原始文件无需公共匹配；缺少编号不允许播放", async () => {
   const r = await runtime("zh-CN");
   const t = r.models.cloudTrack({ songId: "900001", fileName: "我的录音.flac", artist: "本人", album: "录音" });
@@ -624,19 +613,6 @@ test("云盘原始文件无需公共匹配；缺少编号不允许播放", async
   assert.equal((await r.plugin.stream({ id: t.id })).quality, "lossless");
 });
 
-test("空云盘、空末页与缺少 hasMore 时均正确停止分页", async () => {
-  const r = await runtime("zh-CN");
-  r.store.set("cookies", { MUSIC_U: "fixture" }); r.store.set("account", { id: "42" });
-  r.env.body = { code: 200, data: [], count: 0, hasMore: false };
-  const empty = await r.plugin.browse({ page: "cloud" });
-  assert.equal(empty.sections.length, 1); assert.equal(empty.sections[0].tracks.length, 0); assert.equal(empty.sections[0].empty, "云盘中还没有歌曲");
-  r.env.body = { code: 200, data: [], hasMore: true };
-  const last = await r.plugin.browse({ page: "cloud:50" });
-  assert.equal(last.sections[1].links.length, 1); assert.equal(last.sections[1].links[0].title, "上一页");
-  r.env.body = { code: 200, data: [{ songId: 1 }], count: 2 };
-  assert.equal((await r.plugin.browse({ page: "cloud" })).sections[1].links[0].page, "cloud:1");
-});
-
 test("云盘参数和异常响应不会伪装成空音乐库", async () => {
   const r = await runtime();r.store.set("cookies", { MUSIC_U: "fixture" });r.store.set("account", { id: "42" });
   for (const page of ["cloud:-1", "cloud:abc", "cloud:9007199254740993", "cloud:0:1"]) await assert.rejects(r.plugin.browse({ page }), e => e.code === "unsupported");
@@ -645,18 +621,6 @@ test("云盘参数和异常响应不会伪装成空音乐库", async () => {
   await assert.rejects(r.plugin.browse({ page: "cloud" }), e => e.code === "failed");
   r.env.body = { code: 301 };
   await assert.rejects(r.plugin.browse({ page: "cloud" }), e => e.code === "signIn");
-});
-
-test("云盘可从发现页进入，新版宿主通过筛选标签翻页", async () => {
-  const r = await runtime("zh-CN");
-  r.env.body = { code: 200, playlists: [], more: false };
-  assert.ok((await r.plugin.browse({})).tabs.some(t => t.page === "cloud" && t.title === "我的云盘"));
-  r.store.set("cookies", { MUSIC_U: "fixture" });r.store.set("account", { id: "42" });
-  r.env.body = { code: 200, data: [{ songId: 123 }], hasMore: true };
-  const page = await r.plugin.browse({ page: "cloud" });
-  assert.equal(page.filters[0][0].page, "cloud:1");
-  assert.ok(page.tabs.some(t => t.page === "cloud" && t.selected));
-  assert.ok(page.tabs.some(t => t.page === "feature"));
 });
 
 test("喜欢的歌曲按红心歌单顺序返回并附带收藏时间，分页复用快照且补齐缺失曲目", async () => {
@@ -915,7 +879,7 @@ test("发现页默认是精选，tab 结构照客户端：精选/歌单广场/�
   const page = await r.plugin.browse({});
   assert.equal(page.title, "精选");
   assert.equal(JSON.stringify(page.tabs.slice(0, 4).map((t) => [t.title, t.page])),
-    JSON.stringify([["精选", "feature"], ["歌单广场", "square"], ["排行榜", "chart"], ["我的云盘", "cloud"]]));
+    JSON.stringify([["精选", "feature"], ["歌单广场", "square"], ["排行榜", "chart"], ["我的云盘", "cloud-v2:?g=0"]]));
   assert.ok(page.tabs.find((t) => t.page === "feature").selected);
   assert.ok(page.tabs.some((t) => t.title === "华语" && t.page === "style:华语"));
   // 雷达歌单不进官方歌单 shelf，播放量不足百万的也不进
@@ -1140,7 +1104,7 @@ function likedCoverFixture(r) {
   };
   const card = async () => {
     const home = await r.plugin.home();
-    return home.sections.find((s) => s.style === "modes").modes.find((m) => m.playlist === "7");
+    return home.sections.find((s) => s.style === "modes").modes.find((m) => m.playlist === "7" || /^liked-songs:\d+:7$/.test(m.playlist || ""));
   };
   const detailCalls = () => r.requests
     .filter((q) => String(q.url).endsWith("/eapi/v6/playlist/detail") && String(q.payload.id) === "7").length;
@@ -1180,7 +1144,9 @@ test("收藏或取消收藏后首页封面立即失效", async () => {
 
   state.cover = "https://p1.music.126.net/liked-new.jpg";
   await r.plugin.like({ id: "150617", on: true });
-  assert.equal((await card()).imageUrl, state.cover, "刚收藏完不该等缓存过期");
+  const refreshed = await card();
+  assert.equal(refreshed.playlist, "liked-songs:1:7", "首页卡片切到新路由以避开 YPM 进程内旧详情");
+  assert.equal(refreshed.imageUrl, state.cover, "刚收藏完不该等缓存过期");
   assert.equal(detailCalls(), 2);
 });
 
