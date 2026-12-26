@@ -1,7 +1,7 @@
-import { api, fail, hasSession, requireAccount } from "../core/http.js";
+import { api, fail, id, hasSession, requireAccount } from "../core/http.js";
 import * as model from "../models.js";
 import { t } from "../i18n.js";
-import { HEARTBEAT, PERSONAL_RADAR, ROAM, dailyPlaylistId, currentId, offsetOf, sessionKey } from "../core/runtime.js";
+import { HEARTBEAT, PERSONAL_RADAR, ROAM, dailyPlaylistId, dailyPlaylistRetryId, currentId, offsetOf, sessionKey } from "../core/runtime.js";
 import { STYLES, TABS, discoverTabs } from "../core/navigation.js";
 import { details } from "../core/details.js";
 import { dailyTracks, likedCover, likedPlaylistId, likedPlaylistRouteId } from "./playlists.js";
@@ -26,8 +26,11 @@ function feedPlaylist(r, split = false) {
   const s = String(raw).trim();
   const i = s.indexOf("|");
   const [name, subtitle] = split && i > 0 ? [s.slice(0, i).trim(), s.slice(i + 1).trim()] : [s, ""];
+  const tags = model.playlistTags(r.tags);
   return {
-    id: String(r.resourceId), name, subtitle,
+    id: String(r.resourceId), name,
+    ...(subtitle ? { subtitle } : {}),
+    ...(tags.length ? { tags } : {}),
     imageUrl: String(ui.image?.imageUrl || "").replace(/^http:\/\//, "https://"),
     plays: ext.playCount || 0,
   };
@@ -59,10 +62,13 @@ function officialRadars() {
   return radarCache;
 }
 
+let dailyRetryNonce = 0;
+
 export async function home() {
   const j = await api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 });
   const sections = [];
   let featured = 0;
+  let dailyRetry = false;
   if (await hasSession()) {
     // 宿主把前两个 Mode 画成大卡、第三个起画成小行。小行一行放 3 个，所以这里排成
     // 「心动模式 / 我喜欢的音乐 / 最近播放」正好填满一行；前两张大卡用每日推荐和推荐歌单填。
@@ -89,17 +95,17 @@ export async function home() {
     } catch (_) { /* 最近播放取不到就不放这一行 */ }
     // 私人漫游：客户端首页的常驻入口。
     extra.push({ title: t("私人漫游"), subtitle: t("根据你的口味无限推荐"), station: ROAM });
-
     const heroes = [];
-    let daily = false;
     try {
       const tracks = await dailyTracks();
       if (tracks.length) {
         heroes.push({ title: t("每日推荐"), subtitle: t("根据你的听歌喜好更新"), playlist: dailyPlaylistId(), tracks });
-        daily = true;
+      } else {
+        dailyRetry = true;
       }
     } catch (e) {
       if (e.code === "signIn") throw e;
+      dailyRetry = true;
     }
     // 私人雷达：和客户端一样用大卡，今天的第一首做副标题。
     try {
@@ -121,8 +127,11 @@ export async function home() {
       heroes.push({ title: p.name, subtitle: p.owner, playlist: p.id, imageUrl: p.imageUrl });
     }
     while (heroes.length < 2 && extra.length) heroes.push(extra.shift());
+    if (dailyRetry) {
+      // 重试模式不内嵌旧曲目；每次首页生成新路由后缀，避开宿主可能缓存的旧日推详情。
+      extra.push({ title: t("每日推荐"), subtitle: t("重新加载今日推荐"), playlist: dailyPlaylistRetryId(++dailyRetryNonce) });
+    }
     sections.push({ style: "modes", modes: [...heroes, { title: t("心动模式"), subtitle: t("接着当前歌曲继续推荐"), station: HEARTBEAT }, ...extra] });
-    if (!daily) sections.push({ title: t("每日推荐"), links: [{ title: t("每日推荐歌曲"), page: "daily", subtitle: t("根据你的听歌喜好更新") }] });
 
     // 推荐流：推荐歌单、为你推荐的歌曲、雷达歌单，顺序照客户端首页。
     let feed = [];
@@ -192,7 +201,6 @@ export async function home() {
       }));
     if (charts.length) sections.push({ title: t("榜单精选"), style: "charts", playlists: charts });
   } catch (_) { /* 榜单取不到就省略 */ }
-  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "chart" }, { title: t("最新专辑"), page: "new-albums" }, { title: t("歌单广场"), page: "square" }] });
   return { title: t("网易云音乐"), sections };
 }
 
@@ -218,9 +226,12 @@ function cover(u, size = 512) {
 
 function featuredPlaylist(x) {
   const [name, subtitle] = splitTitle(x.name);
+  const tags = model.playlistTags(x.tags);
   return {
     id: String(x.id), name, imageUrl: cover(x.coverImgUrl || x.picUrl),
-    subtitle, plays: x.playCount || 0,
+    ...(subtitle ? { subtitle } : {}),
+    ...(tags.length ? { tags } : {}),
+    plays: x.playCount || 0,
     description: x.description || "", owner: x.creator?.nickname || "",
     trackCount: x.trackCount || 0,
   };
@@ -363,7 +374,14 @@ async function chartTab() {
       sections.push({
         title: g.name,
         style: "grid",
-        playlists: list.map((x) => ({ id: String(x.id), name: x.name, imageUrl: cover(x.coverUrl || x.firstCoverUrl), subtitle: x.updateFrequency || "" })),
+        playlists: list.map((x) => {
+          const tags = model.playlistTags(x.tags);
+          return {
+            id: String(x.id), name: x.name, imageUrl: cover(x.coverUrl || x.firstCoverUrl),
+            ...(x.updateFrequency ? { subtitle: x.updateFrequency } : {}),
+            ...(tags.length ? { tags } : {}),
+          };
+        }),
       });
     }
   }
@@ -384,6 +402,50 @@ async function styleTab(name) {
   return { title: t(name), sections };
 }
 
+const ALBUM_AREAS = [["ALL", "全部"], ["ZH", "华语"], ["EA", "欧美"], ["KR", "韩国"], ["JP", "日本"]];
+const ALBUM_LIMIT = 30;
+
+function albumRoute(area, offset = 0) {
+  return area === "ALL" && offset === 0 ? "new-albums" : `new-albums:${area}:${offset}`;
+}
+
+function hasNextAlbumPage(result, offset) {
+  const { total, more, albums } = result;
+  const next = offset + ALBUM_LIMIT;
+  if (albums.length !== ALBUM_LIMIT || !Number.isSafeInteger(next)) return false;
+  if (total !== undefined && (!Number.isSafeInteger(total) || total <= next)) return false;
+  return more === undefined || more === true;
+}
+
+async function newAlbums(page) {
+  const tabs = discoverTabs("new-albums");
+  const title = t("最新专辑");
+  const featured = t("精选");
+  const grid = (title, albums) => ({ title, style: "grid", albums: albums.map(model.album) });
+  if (page === "new-albums:featured") {
+    const result = await api("/api/discovery/newAlbum");
+    return { tabs, sections: [grid(`${title} · ${featured}`, result.albums || [])] };
+  }
+  const match = page === "new-albums" ? ["", "ALL", "0"] : /^new-albums:([A-Z]+):(0|[1-9]\d*)$/.exec(page);
+  const area = match?.[1];
+  const offset = Number(match?.[2]);
+  if (!ALBUM_AREAS.some(([key]) => key === area) || !Number.isSafeInteger(offset) || offset % ALBUM_LIMIT) {
+    fail("unsupported", "不支持这个发现页面");
+  }
+  const result = await api("/api/album/new", { area, limit: ALBUM_LIMIT, offset, total: true }, { allowMissing: true });
+  if (!Array.isArray(result?.albums)) {
+    // Keep global recommendations on their own route, outside regional caches.
+    return { tabs, filters: [[{ title: featured, page: "new-albums:featured" }]], sections: [] };
+  }
+  const regions = ALBUM_AREAS.map(([key, label]) => ({ title: t(label), page: albumRoute(key), selected: area === key }));
+  const filters = [regions];
+  const nav = [];
+  if (offset > 0) nav.push({ title: t("上一页"), page: albumRoute(area, offset - ALBUM_LIMIT) });
+  if (hasNextAlbumPage(result, offset)) nav.push({ title: t("下一页"), page: albumRoute(area, offset + ALBUM_LIMIT) });
+  if (nav.length) filters.push(nav);
+  return { tabs, filters, sections: [grid(title, result.albums)] };
+}
+
 export async function browse({ page = "" }) {
   // 云盘（含分页）和每日推荐保留独立页面；其余按客户端发现的 tab 结构走。
   if (page === "cloud" || page.startsWith("cloud:") || page.startsWith(CLOUD_VIEW_PREFIX) || page.startsWith(CLOUD_V2_PREFIX)) return cloudPage(page);
@@ -391,10 +453,7 @@ export async function browse({ page = "" }) {
     await requireAccount();
     return { title: t("每日推荐歌曲"), sections: [{ tracks: await dailyTracks() }] };
   }
-  if (page === "new-albums") {
-    const j = await api("/api/discovery/newAlbum");
-    return { title: t("最新专辑"), sections: [{ style: "grid", albums: (j.albums || []).map(model.album) }] };
-  }
+  if (page.startsWith("new-albums")) return newAlbums(page);
   // 旧的分类分页链接（playlists:分类:偏移）重定向进歌单广场，保持首页入口可用。
   if (page.startsWith("playlists:")) {
     const [, category = "全部"] = page.split(":");
@@ -410,4 +469,34 @@ export async function browse({ page = "" }) {
     : tab === "style" ? styleTab(arg || STYLES[0][0])
     : featureTab());
   return { tabs: discoverTabs(active), ...body };
+}
+
+export async function similar({ id: value } = {}) {
+  const deadline = Date.now() + 25000; // 25s absolute budget shared with hydration
+  const seedId = id(value);
+  const remainingPrimary = deadline - Date.now();
+  if (remainingPrimary <= 0) fail("failed", "操作超时，请稍后重试");
+  const j = await api("/api/v1/discovery/simiSong", { songid: seedId, limit: 50, offset: 0 }, { timeoutMs: Math.max(1, Math.floor(Math.min(20000, remainingPrimary))) });
+  if (!j || typeof j !== "object" || !Array.isArray(j.songs)) {
+    fail("failed", "网易云返回了无法识别的响应，请稍后重试");
+  }
+  const seen = new Set([seedId]);
+  const ordered = [];
+  for (const song of j.songs) {
+    if (!song || typeof song !== "object") continue;
+    const rawId = song.id;
+    const validId = typeof rawId === "string"
+      ? /^[1-9]\d*$/.test(rawId)
+      : (typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0);
+    if (!validId) continue;
+    const sid = String(rawId);
+    if (seen.has(sid)) continue;
+    seen.add(sid);
+    ordered.push({ sid, song });
+  }
+  if (!ordered.length) return [];
+  // details 对缺失曲目补不可用占位项，网络/接口失败则向上抛出。
+  const hydrated = await details(ordered.map((item) => item.sid), { deadline });
+  const byId = new Map(hydrated.map((tr) => [tr.id, tr]));
+  return ordered.map(({ sid, song }) => byId.get(sid) || { ...model.track(song, song.privilege), unavailable: true });
 }

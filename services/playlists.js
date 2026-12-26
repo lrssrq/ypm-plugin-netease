@@ -1,42 +1,33 @@
 import { api, fail, id, hasSession, requireAccount } from "../core/http.js";
 import * as model from "../models.js";
 import { t } from "../i18n.js";
-import { DAILY_PLAYLIST, HEARTBEAT, LIKED_PAGE_TTL, LIKED_TTL, PAGE, attachAdded, currentId, isLikedPlaylist, offsetOf, sessionKey } from "../core/runtime.js";
-import { details } from "../core/details.js";
+import { HEARTBEAT, LIKED_PAGE_TTL, LIKED_TTL, PAGE, attachAdded, currentId, isDailyPlaylistId, isLikedPlaylist, offsetOf, sessionKey } from "../core/runtime.js";
+import { details, DETAIL_BATCH_SIZE } from "../core/details.js";
 import {
   MAX_FULL_PLAYLIST_TRACKS, partitionTracks, parseVolumeId, splitPlaylistCards, volumeDescription, volumeId, volumeName, volumeSubtitle,
 } from "../core/playlistVolumes.js";
-import { invalidatePlaylistCount, knownPlaylistCount, playlistSourceVersion, reconcileLikedCountAfterMutation, recordPlaylistCount, resetPlaylistCountsForSession } from "../core/playlistCounts.js";
+import { playlistSourceVersion, reconcileLikedCountAfterMutation, recordPlaylistCount, resetPlaylistCountsForSession } from "../core/playlistCounts.js";
+import { assertCurrentSession, bumpPlaylistGeneration, enqueuePlaylistWrite, executeWriteWithReconcile, invalidateAfterPlaylistMutation, isPlaylistDeletedInSession, makeWriteDeadlineContext, playlistGeneration, resetPlaylistGenerationsForSession } from "../core/playlistShared.js";
 import { resetCloudSearchIndexes } from "./cloudSearch.js";
 import { getCloudIndex, cloudRows, CLOUD_GROUP_SIZE } from "./cloudIndex.js";
 
 let likedPlaylistCache = null;
 let likedCache = null;
 const playlistLoads = new Map();
+const coverEvidence = new Map();
+
+function applyArtwork(card, raw, key) {
+  const evidence = coverEvidence.get(key + "|" + card.id);
+  return model.playlistArtwork(card, raw, evidence?.removedImage);
+}
 // Only guards late/in-flight loads after a confirmed mutation. Whole playlist
 // results are never retained after a call returns; YPM owns reopen caching.
-const playlistGenerations = new Map();
-function playlistGeneration(accountKey, rootId) { return playlistGenerations.get(`${accountKey}|${rootId}`) || 0; }
-function bumpPlaylistGeneration(accountKey, rootId) {
-  const key = `${accountKey}|${rootId}`;
-  const next = (playlistGenerations.get(key) || 0) + 1;
-  playlistGenerations.set(key, next);
-  return next;
-}
-function resetPlaylistGenerationsForSession(accountKey) {
-  for (const key of [...playlistGenerations.keys()]) if (key.startsWith(`${accountKey}|`)) playlistGenerations.delete(key);
-}
 const CLOUD_PLAYLIST = /^cloud-drive(?::([1-9]\d*))?$/;
 const LIKED_SESSION_KEY = "likedSessionKey";
 const LIKED_PLAYLIST_ROUTE = /^liked-songs:([1-9]\d*):([1-9]\d*)$/;
 const LIKED_ROUTE_REVISION_KEY = "likedPlaylistRevision";
 const LIKED_STORAGE_KEYS = ["likedIds", "likedAt", "likedListId", "likedCover", "likedCoverAt", LIKED_SESSION_KEY];
 
-function assertCurrentSession(key, accountId) {
-  if (String(currentId()) !== String(accountId) || sessionKey(accountId) !== key) {
-    fail("signIn", "登录状态已变化，请重新扫码");
-  }
-}
 function ensureLikedNamespace(key, accountId) {
   assertCurrentSession(key, accountId);
   if (host.storage.get(LIKED_SESSION_KEY) !== key) {
@@ -88,7 +79,7 @@ export async function dailyTracks() {
 export async function playlist({ id: value } = {}) {
   if (typeof value === "string" && CLOUD_PLAYLIST.test(value)) return cloudPlaylist(value);
   // 日推是插件内的只读列表，不是网易云歌单，不能传给普通歌单接口。
-  if (typeof value === "string" && DAILY_PLAYLIST.test(value)) {
+  if (isDailyPlaylistId(value)) {
     await requireAccount();
     const tracks = await dailyTracks();
     return {
@@ -155,12 +146,6 @@ async function cloudPlaylist(value) {
   };
 }
 
-function withCountLine(description, line) {
-  const original = typeof description === "string" ? description : "";
-  if (!original) return line;
-  if (original === line || original.startsWith(`${line}\n`)) return original;
-  return `${line}\n${original}`;
-}
 const displayCount = (value) => String(Math.max(0, Math.floor(Number(value) || 0))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 
 async function loadPlaylist(value, accountKey) {
@@ -172,6 +157,7 @@ async function loadPlaylist(value, accountKey) {
   const j = await api("/api/v6/playlist/detail", { id: playlistId, n: requestedVolume ? 0 : 1000, s: 0 });
   if (!j.playlist) fail("unavailable", "歌单不存在，或没有访问权限");
   const p = j.playlist;
+  if (isPlaylistDeletedInSession(accountKey, playlistId)) fail("unavailable", "歌单不存在，或没有访问权限");
   const remoteVersion = playlistSourceVersion(p);
   let entries = (Array.isArray(p.trackIds) ? p.trackIds : []).map((x) => ({ id: String(x.id), added: model.timestamp(x.at) }));
   const rawTracks = Array.isArray(p.tracks) ? p.tracks : [];
@@ -209,6 +195,8 @@ async function loadPlaylist(value, accountKey) {
   const sessionCurrent = sessionKey(currentId()) === accountKey;
   const generationCurrent = playlistGeneration(accountKey, playlistId) === generation;
   const modeled = model.playlist(p, currentId());
+  const uncountedTagNames = model.playlistTagGroups(p.tags).uncounted;
+  const tagLine = uncountedTagNames.length ? t("标签：{names}", { names: uncountedTagNames.join(", ") }) : "";
   let description;
   if (selected) {
     const volumeLine = t("本卷 {current} 首 · 全单 {total} 首 · 第 {part}/{parts} 卷", {
@@ -216,16 +204,31 @@ async function loadPlaylist(value, accountKey) {
     });
     const readOnlyLine = volumeDescription(selected);
     const original = typeof p.description === "string" ? p.description : "";
-    description = original ? `${volumeLine}\n${readOnlyLine}\n${original}` : `${volumeLine}\n${readOnlyLine}`;
+    // 分卷保留只读摘要行，未计数标签名称附为纯文本，不用曲目总数冒充标签曲数。
+    description = [volumeLine, readOnlyLine, original, tagLine].filter(Boolean).join("\n");
   } else {
-    description = withCountLine(p.description, t("共 {count} 首", { count: displayCount(tracks.length) }));
+    // 可编辑/普通歌单不再注入静态“共 X 首”（宿主删除曲目不会重写简介，静态文本会过期）。
+    // 原样保留作者简介（包括作者自己写的数字文本），未知标签计数仅附纯文本行。
+    const original = typeof p.description === "string" ? p.description : "";
+    description = [original, tagLine].filter(Boolean).join("\n");
   }
   const base = { ...modeled, description, station: HEARTBEAT, tracks, trackCount: tracks.length };
+  if (isPlaylistDeletedInSession(accountKey, playlistId)) fail("unavailable", "歌单不存在，或没有访问权限");
   if (!selected) {
     // Detail is authoritative for songs actually present. Persist a tiny
     // non-sensitive override so later playlist cards (liked/regular) agree.
     if (sessionCurrent && generationCurrent) {
       recordPlaylistCount(playlistId, tracks.length, { sourceCount: declared, version: remoteVersion });
+      const token = accountKey + "|" + playlistId;
+      if (tracks.length && String(p.id) === playlistId) {
+        coverEvidence.delete(token);
+        if (base.mine && !p.subscribed && p.specialType === 0 && p.trackCount === tracks.length && tracks.length <= 2 &&
+            base.imageUrl && base.imageUrl === tracks[0].album?.imageUrl) {
+          if (coverEvidence.size >= 800) coverEvidence.delete(coverEvidence.keys().next().value);
+          coverEvidence.set(token, { trackId: tracks[0].id, image: base.imageUrl, ids: tracks.map(t => t.id) });
+        }
+      }
+      if (String(p.id) === playlistId) return applyArtwork(base, p, accountKey);
     }
     return base;
   }
@@ -244,81 +247,177 @@ async function loadPlaylist(value, accountKey) {
 
 export async function removeFromPlaylist({ id: value, trackIds = [] }) {
   if (typeof value === "string" && CLOUD_PLAYLIST.test(value)) fail("unavailable", "“我的云盘”是只读歌单，不能添加、删除或修改歌曲。");
+  const startedAt = Date.now();
   const user = await requireAccount();
   const playlistId = id(value);
   const tracks = [...new Set(trackIds.map(id))];
   if (!tracks.length) return;
-  await mutateMembership(user, playlistId, tracks, "del");
+  const ctx = makeWriteDeadlineContext(startedAt, user);
+  await enqueuePlaylistWrite(ctx.key, playlistId, () => {
+    ctx.assertPreflightActive();
+    return mutateMembership(ctx, user, playlistId, tracks, "del");
+  }, ctx.queueOptions());
+}
+
+// 原始用户歌单分页读取，与卡片映射分离，供展示、个人主页计数与只读核对共用。
+// strict 模式校验分页标志、页内/跨页重复、有效 ID、total 一致与终页数量；无法证明读全时 complete=false。
+export async function readRawUserPlaylists(userId, options = {}) {
+  const strict = Boolean(options.strict);
+  const deadline = Number.isFinite(options.deadline) ? options.deadline : Infinity;
+  const maxTimeoutMs = Number.isFinite(options.maxTimeoutMs) ? options.maxTimeoutMs : 20000;
+  const accountKey = options.accountKey || null;
+  const items = [];
+  const seenIds = new Set();
+  let expectedTotal = null;
+  const canonicalPid = (value) => {
+    if (typeof value === "string") return /^[1-9]\d*$/.test(value) ? value : null;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
+    return null;
+  };
+  for (let offset = 0; offset < 10000; offset += 1000) {
+    if (accountKey) assertCurrentSession(accountKey, String(userId));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { items, complete: false };
+    const apiOptions = {};
+    if (Number.isFinite(deadline) || maxTimeoutMs < 20000) apiOptions.timeoutMs = Math.max(1, Math.floor(Math.min(maxTimeoutMs, remaining)));
+    if (options.persist === false) apiOptions.persist = false;
+    const j = await api("/api/user/playlist", { uid: String(userId), limit: 1000, offset, includeVideo: false }, apiOptions);
+    if (accountKey) assertCurrentSession(accountKey, String(userId));
+    if (!j || typeof j !== "object" || !Array.isArray(j.playlist)) return { items, complete: false };
+    const pageItems = j.playlist;
+    if (strict) {
+      if (typeof j.more !== "boolean") return { items, complete: false };
+      if (Date.now() > deadline) return { items, complete: false };
+      const pageIds = new Set();
+      for (const p of pageItems) {
+        const pid = p && typeof p === "object" ? canonicalPid(p.id) : null;
+        if (!pid || pageIds.has(pid) || seenIds.has(pid)) return { items, complete: false };
+        pageIds.add(pid);
+      }
+      if (j.more && (pageItems.length === 0 || pageItems.length < 1000)) return { items, complete: false };
+      if (j.total !== undefined && j.total !== null) {
+        if (typeof j.total !== "number" || !Number.isSafeInteger(j.total) || j.total < 0) return { items, complete: false };
+        if (expectedTotal === null) expectedTotal = j.total;
+        else if (expectedTotal !== j.total) return { items, complete: false };
+      }
+      const nextCount = items.length + pageItems.length;
+      if (expectedTotal !== null) {
+        if (j.more && nextCount >= expectedTotal) return { items, complete: false };
+        if (!j.more && nextCount !== expectedTotal) return { items, complete: false };
+      }
+      for (const pid of pageIds) seenIds.add(pid);
+    }
+    items.push(...pageItems);
+    if (!(strict ? j.more : Boolean(j.more)) || !pageItems.length) return { items, complete: true };
+  }
+  return { items, complete: false };
+}
+
+// 共享的纯映射函数：相同的 model.playlist、计数覆盖与分卷展开。不含喜欢缓存写入或路由改写副作用；
+// likedRoute 与缓存副作用由 Library 调用方在外部传入/处理。资料库「我创建的」过滤即结果中 mine === true 的卡。
+// 会话内已确认删除的歌单在此统一过滤（服务端列表可能短时滞后仍返回它们）；
+// 调用方对原始分页的完整性校验在映射之前完成，不受过滤影响。
+export function mapLibraryCards(rawItems, userId, { likedRoute = (id) => id } = {}) {
+  const accountKey = sessionKey(userId);
+  const cards = [];
+  for (const x of rawItems || []) {
+    if (!x || typeof x !== "object") continue;
+    const rawId = typeof x.id === "string" && /^[1-9]\d*$/.test(x.id) ? x.id
+      : typeof x.id === "number" && Number.isSafeInteger(x.id) && x.id > 0 ? String(x.id) : null;
+    if (rawId && isPlaylistDeletedInSession(accountKey, rawId)) continue;
+    const mapped = model.playlist(x, userId);
+    // 必须先让 splitPlaylistCards 用真实数字 ID 应用计数覆盖与分卷，再改写固定喜欢卡的路由 ID。
+    for (const card of splitPlaylistCards(mapped)) {
+      cards.push(card.fixed && card.id && !card.volume ? { ...card, id: likedRoute(card.id) } : applyArtwork(card, x, accountKey));
+    }
+  }
+  return cards;
 }
 
 export async function playlists() {
   const user = await requireAccount();
   const key = sessionKey(user.id);
-  const result = [];
-  // API 最多 1000 条一页；按 more 取完，不能静默丢失后面的歌单。
-  for (let offset = 0; offset < 10000; offset += 1000) {
-    const j = await api("/api/user/playlist", { uid: user.id, limit: 1000, offset, includeVideo: false });
-    const items = j.playlist || [];
-    for (const x of items) {
-      let mapped = model.playlist(x, user.id);
-      if (mapped.fixed && mapped.id && sessionKey(currentId()) === key) {
-        likedPlaylistCache = { key, id: mapped.id };
-        const knownCount = knownPlaylistCount(mapped);
-        if (knownCount !== null) mapped = { ...mapped, trackCount: knownCount };
-        // Keep the real ID inside counts/API calls; only the host-facing
-        // route changes when the in-memory detail needs to be bypassed.
-        mapped = { ...mapped, id: likedRouteId(mapped.id) };
-      }
-      result.push(...splitPlaylistCards(mapped));
+  const { items, complete } = await readRawUserPlaylists(user.id);
+  if (!complete && items.length >= 10000) fail("unsupported", "账号歌单数量超过插件当前支持范围");
+  // Library-only 缓存副作用放在共享映射器之外。
+  for (const x of items) {
+    const rawId = x?.id !== undefined && x?.id !== null ? String(x.id) : "";
+    if (rawId && isLikedPlaylist(x, user.id) && sessionKey(currentId()) === key) {
+      likedPlaylistCache = { key, id: rawId };
     }
-    if (!j.more || !items.length) return result;
   }
-  fail("unsupported", "账号歌单数量超过插件当前支持范围");
+  return mapLibraryCards(items, user.id, { likedRoute: likedRouteId });
 }
 
 export async function addToPlaylist({ id: value, trackIds = [] }) {
   if (typeof value === "string" && CLOUD_PLAYLIST.test(value)) fail("unavailable", "“我的云盘”是只读歌单，不能添加、删除或修改歌曲。");
+  const startedAt = Date.now();
   const user = await requireAccount();
   const playlistId = id(value);
   const tracks = [...new Set(trackIds.map(id))];
   if (!tracks.length) return;
-  await mutateMembership(user, playlistId, tracks, "add");
+  const ctx = makeWriteDeadlineContext(startedAt, user);
+  await enqueuePlaylistWrite(ctx.key, playlistId, () => {
+    ctx.assertPreflightActive();
+    return mutateMembership(ctx, user, playlistId, tracks, "add");
+  }, ctx.queueOptions());
 }
 
-function invalidateAfterPlaylistMutation(accountKey, playlistId) {
-  bumpPlaylistGeneration(accountKey, playlistId);
-  invalidatePlaylistCount(playlistId);
-  try {
-    if (host.cache && typeof host.cache.invalidate === "function") {
-      host.cache.invalidate([`playlist/${playlistId}`, "library/playlists", "home"]);
-    }
-  } catch (_) { /* host refresh is advisory; local caches were already cleared */ }
-}
-
-async function membershipReflected(playlistId, tracks, op) {
-  try {
-    const j = await api("/api/v6/playlist/detail", { id: id(playlistId), n: 0, s: 0 }, { persist: false });
-    const ids = new Set((Array.isArray(j.playlist?.trackIds) ? j.playlist.trackIds : []).map((x) => String(x.id)));
-    return op === "add" ? tracks.every((trackId) => ids.has(trackId)) : tracks.every((trackId) => !ids.has(trackId));
-  } catch (_) {
-    return false;
+// 严格只读核对：必须返回匹配 ID 的 playlist、完整可解析的 trackIds 序列且长度与声明 trackCount 一致。
+// 缺 playlist / 缺 trackIds / 缺 trackCount / 截断 / 其他 ID 一律返回 false，绝不把缺失当成空列表或已删除。
+async function membershipReflected(ctx, playlistId, tracks, op, timeoutMs) {
+  ctx.assertSession();
+  const j = await api("/api/v6/playlist/detail", { id: id(playlistId), n: 0, s: 0 }, {
+    persist: false, timeoutMs, diag: { op: op === "add" ? "addToPlaylist" : "removeFromPlaylist", phase: "verify" },
+  });
+  ctx.assertSession();
+  if (!j || typeof j !== "object" || !j.playlist || typeof j.playlist !== "object" || Array.isArray(j.playlist)) return false;
+  const p = j.playlist;
+  const canonical = (v) => {
+    if (typeof v === "string") return /^[1-9]\d*$/.test(v) ? v : null;
+    if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) return String(v);
+    return null;
+  };
+  if (canonical(p.id) !== playlistId) return false;
+  if (!Array.isArray(p.trackIds)) return false;
+  if (typeof p.trackCount !== "number" || !Number.isSafeInteger(p.trackCount) || p.trackCount < 0 || p.trackCount !== p.trackIds.length) return false;
+  const ids = [];
+  for (const entry of p.trackIds) {
+    const tid = entry && typeof entry === "object" ? canonical(entry.id) : null;
+    if (!tid) return false;
+    ids.push(tid);
   }
+  const set = new Set(ids);
+  return op === "add" ? tracks.every((trackId) => set.has(trackId)) : tracks.every((trackId) => !set.has(trackId));
 }
 
-async function mutateMembership(user, playlistId, tracks, op) {
+async function mutateMembership(ctx, user, playlistId, tracks, op) {
   const accountKey = sessionKey(user.id);
-  try {
-    await api("/api/playlist/manipulate/tracks", {
+  if (isPlaylistDeletedInSession(ctx.key, playlistId)) fail("unavailable", "歌单不存在，或没有访问权限");
+  const opName = op === "add" ? "addToPlaylist" : "removeFromPlaylist";
+  await executeWriteWithReconcile(ctx, {
+    run: (timeoutMs) => api("/api/playlist/manipulate/tracks", {
       op, pid: playlistId, trackIds: JSON.stringify(tracks), imme: "true",
-    });
-  } catch (error) {
-    const uncertain = Boolean(error && (error.retryable || error.outcomeUnknown || error.timedOut));
-    if (!uncertain || error.code === "signIn") throw error; // definite failure: keep all local state
-    // Timeout/lost response: do not repeat the write. Refresh read-only and only
-    // clear local derivations when the server confirms the desired membership.
-    if (!(await membershipReflected(playlistId, tracks, op))) throw error;
-  }
-  if (sessionKey(currentId()) === accountKey) invalidateAfterPlaylistMutation(accountKey, playlistId);
+    }, { timeoutMs, diag: { op: opName, phase: "write" } }),
+    verify: ({ nextTimeout }) => {
+      const timeoutMs = nextTimeout();
+      if (timeoutMs <= 0) return false;
+      return membershipReflected(ctx, playlistId, tracks, op, timeoutMs);
+    },
+    buildResult: async () => undefined,
+    cleanup: () => {
+      if (sessionKey(currentId()) !== accountKey) return;
+      const token = accountKey + "|" + playlistId;
+      const prior = coverEvidence.get(token);
+      coverEvidence.delete(token);
+      if (op === "del" && prior?.trackId) {
+        const ids = prior.ids.filter(id => !tracks.includes(id));
+        if (!ids.length) coverEvidence.set(token, { removedImage: prior.image });
+        else if (ids.includes(prior.trackId)) coverEvidence.set(token, { ...prior, ids });
+      }
+      invalidateAfterPlaylistMutation(accountKey, playlistId, { includeProfile: true });
+    },
+  });
 }
 
 // 「我喜欢的音乐」封面跟最新收藏更新，按收藏列表的 5 分钟节奏过期。
@@ -362,6 +461,14 @@ async function likedOrder(user) {
   return items.map(([value]) => value);
 }
 
+function assertLikedRead(key, accountId, revision) {
+  assertCurrentSession(key, accountId);
+  if (revision !== host.storage.get(LIKED_ROUTE_REVISION_KEY)) {
+    // An error lets MyGo ask again. A false answer would stick for the session.
+    fail("failed", "请稍后重试", true);
+  }
+}
+
 export async function likedIds() {
   const accountId = currentId();
   const key = sessionKey(accountId);
@@ -369,9 +476,16 @@ export async function likedIds() {
   assertCurrentSession(key, accountId);
   const cached = host.storage.get("likedIds");
   if (Array.isArray(cached) && cacheBelongsTo(key) && Date.now() - (host.storage.get("likedAt") || 0) < LIKED_TTL) return cached;
+  const revision = host.storage.get(LIKED_ROUTE_REVISION_KEY);
+  const before = likedCache;
   const j = await api("/api/song/like/get", { uid: user.id });
-  assertCurrentSession(key, accountId);
-  const ids = (j.ids || []).map(String);
+  assertLikedRead(key, accountId, revision);
+  // A complete Library snapshot may have arrived while this request was pending.
+  if (likedCache !== before && likedCache?.key === key) return likedCache.entries.map(x => x.id);
+  if (!Array.isArray(j.ids) || j.ids.some(value => !/^[1-9]\d*$/.test(String(value)))) {
+    fail("failed", "网易云返回了无法识别的响应，请稍后重试");
+  }
+  const ids = j.ids.map(String);
   writeLikedField(key, accountId, "likedIds", ids);
   writeLikedField(key, accountId, "likedAt", Date.now());
   return ids;
@@ -416,6 +530,7 @@ async function likedSnapshot(refresh) {
   assertCurrentSession(key, accountId);
   const ttl = refresh ? LIKED_TTL : LIKED_PAGE_TTL;
   if (likedCache?.key === key && Date.now() - likedCache.fetchedAt < ttl) return likedCache;
+  const revision = host.storage.get(LIKED_ROUTE_REVISION_KEY);
   let entries = null;
   let known = new Map();
   const playlistId = await likedPlaylistId(user, key);
@@ -428,14 +543,16 @@ async function likedSnapshot(refresh) {
     const p = j.playlist;
     detailVersion = playlistSourceVersion(p);
     detailSourceCount = Number.isFinite(Number(p?.trackCount)) ? Number(p.trackCount) : null;
-    if (p && Array.isArray(p.trackIds) && p.trackIds.length) {
+    // A truncated ID list must not turn the missing tail into negative hearts.
+    if (Array.isArray(p?.trackIds) && p.trackIds.length && p.trackIds.length >= (detailSourceCount ?? 0) &&
+        p.trackIds.every(item => /^[1-9]\d*$/.test(String(item?.id)))) {
       entries = p.trackIds
         .map((x) => ({ id: String(x.id), at: Number(x.at) || 0, added: model.timestamp(x.at) }))
         .sort((a, b) => b.at - a.at)
         .map(({ id: trackId, added }) => ({ id: trackId, added }));
       const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
       known = new Map((p.tracks || []).map((x) => [String(x.id), model.track(x, privileges.get(String(x.id)))]));
-    } else if (p && !Number(p.trackCount) && Array.isArray(p.trackIds)) {
+    } else if (p?.trackCount === 0 && Array.isArray(p.trackIds) && !p.trackIds.length) {
       entries = [];
     }
   }
@@ -445,8 +562,8 @@ async function likedSnapshot(refresh) {
     assertCurrentSession(key, accountId);
     known = new Map();
   }
-  const snapshot = { key, fetchedAt: Date.now(), entries, known };
-  assertCurrentSession(key, accountId);
+  const snapshot = { key, revision, fetchedAt: Date.now(), entries, known };
+  assertLikedRead(key, accountId, revision);
   likedCache = snapshot;
   // likedIds 的短缓存跟着排序结果走，isLiked 这类查询不用重新打接口。
   writeLikedField(key, accountId, "likedIds", entries.map((x) => x.id));
@@ -459,9 +576,13 @@ export async function liked({ offset = 0 }) {
   const start = offsetOf(offset);
   const snapshot = await likedSnapshot(start === 0);
   const slice = snapshot.entries.slice(start, start + PAGE);
-  const missing = [...new Set(slice.map((x) => x.id).filter((x) => !snapshot.known.has(x)))];
+  // MyGo walks every page before replacing an existing Library. Fill one
+  // provider batch at a time while keeping the host's 50-track pages.
+  const missing = slice.some(x => !snapshot.known.has(x.id))
+    ? [...new Set(snapshot.entries.slice(start, start + DETAIL_BATCH_SIZE).map(x => x.id).filter(id => !snapshot.known.has(id)))]
+    : [];
   for (const track of await details(missing)) snapshot.known.set(track.id, track);
-  assertCurrentSession(snapshot.key, currentId());
+  assertLikedRead(snapshot.key, currentId(), snapshot.revision);
   return {
     tracks: slice.map(({ id: trackId, added }) => attachAdded(snapshot.known.get(trackId), added)),
     more: start + PAGE < snapshot.entries.length,
@@ -498,6 +619,7 @@ export async function like({ id: value, on }) {
   invalidateHostAfterLikeMutation(listId);
 }
 export function resetLikedCaches() {
+  coverEvidence.clear();
   dropLikedCover();
   bumpLikedRouteRevision();
   const oldSession = sessionKey(currentId());

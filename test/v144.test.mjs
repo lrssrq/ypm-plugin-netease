@@ -79,7 +79,7 @@ test("P0 普通歌单 3→4→2：增删成功清除计数/布局并推进在途
   let cards = await r.plugin.playlists();
   assert.equal(cards[0].trackCount, 3);
   let page = await r.plugin.playlist({ id: "888" });
-  assert.equal(page.description, "共 3 首\n原始简介");
+  assert.equal(page.description, "原始简介", "可编辑歌单不再注入静态计数前缀，保留作者原文");
   assert.equal(page.trackCount, 3);
   assert.equal(r.store.get("playlistCounts.v2").records["42:0"]["888"].count, 3);
 
@@ -91,14 +91,16 @@ test("P0 普通歌单 3→4→2：增删成功清除计数/布局并推进在途
   assert.equal(cards[0].trackCount, 4, "加歌后卡片为 4 而非旧记录 3");
   page = await r.plugin.playlist({ id: "888" });
   assert.deepEqual(idsOf(page), ["1", "2", "3", "4"]);
-  assert.equal(page.description.split("\n")[0], "共 4 首");
+  assert.equal(page.description, "原始简介");
+  assert.equal(page.trackCount, 4);
 
   await r.plugin.removeFromPlaylist({ id: "888", trackIds: ["3", "4"] });
   cards = await r.plugin.playlists();
   assert.equal(cards[0].trackCount, 2, "减歌后卡片为 2 而非旧记录 3");
   page = await r.plugin.playlist({ id: "888" });
   assert.deepEqual(idsOf(page), ["1", "2"]);
-  assert.equal(page.description.split("\n")[0], "共 2 首");
+  assert.equal(page.description, "原始简介");
+  assert.equal(page.trackCount, 2);
 
   server.reject = { code: 403, message: "无权限编辑" };
   await assert.rejects(r.plugin.addToPlaylist({ id: "888", trackIds: ["5"] }), (error) => error.code === "failed");
@@ -236,7 +238,7 @@ test("重复打开不保留完成快照：1200 首批+1 详情批每次重取，
   assert.deepEqual(idsOf(grew).slice(0, 1200), idsOf(first));
 });
 
-test("详情/搜索计数展示数据：简介首行共 11,007 首且保留原文；已有前缀不重复；0 首显示；搜索不额外取详情", async () => {
+test("详情/搜索计数展示数据：trackCount 准确且保留作者原文简介不注入静态计数；搜索不额外取详情", async () => {
   const server = makeServer(Array.from({ length: 11007 }, (_, i) => i + 1), { description: "原有介绍\n第二行" });
   const r = await runtime({ store: signed(), env: { reply: (payload, url) => {
     if (url.endsWith("/eapi/cloudsearch/pc")) {
@@ -262,19 +264,20 @@ test("详情/搜索计数展示数据：简介首行共 11,007 首且保留原�
   const details = detailCalls(r).length;
   const grown = await r.plugin.playlist({ id: "888" });
   assert.equal(grown.tracks.length, 11007);
-  assert.equal(grown.description.split("\n")[0], "共 11,007 首");
-  assert.ok(grown.description.endsWith("原有介绍\n第二行"));
+  assert.equal(grown.description, "原有介绍\n第二行");
+  assert.equal(grown.trackCount, 11007);
   assert.equal(detailCalls(r).length, details + 21);
   assert.equal(r.env.requests.filter((request) => request.url.endsWith("/cloudsearch/pc")).length, 1);
 
-  // Cloud description that already begins with the exact count line is not
-  // repeated. A 0-track playlist still has an explicit count line.
+  // Provider description that itself contains count-like text is preserved verbatim (never stripped or duplicated).
   server.description = `${zh["共 {count} 首"].replace("{count}", "11,007")}\n本来就在简介里`;
   server.version++; // same IDs + version bump refreshes metadata/details
   const noDup = await r.plugin.playlist({ id: "888" });
+  assert.equal(noDup.description, server.description);
   assert.equal(noDup.description.split("\n").filter((line) => line === "共 11,007 首").length, 1);
   server.ids = []; server.rawCount = 0; server.version++; server.description = "";
   const zero = await r.plugin.playlist({ id: "888" });
   assert.equal(zero.tracks.length, 0);
-  assert.equal(zero.description, "共 0 首");
+  assert.equal(zero.description, "", "可编辑歌单空简介保持原文空字符串，不生成静态计数文本");
+  assert.equal(zero.trackCount, 0);
 });

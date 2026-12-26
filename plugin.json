@@ -1,7 +1,7 @@
 {
   "id": "netease",
   "name": "网易云音乐",
-  "version": "1.4.1",
+  "version": "1.4.0",
   "minAppVersion": "3.2.0",
   "description": "网易云曲库、歌单、歌词、评论与扫码登录。播放遵循账号会员、地区和版权权限，不提供解锁或下载。",
   "main": "index.js",
@@ -14,25 +14,6 @@
       "music.163.com"
     ]
   },
-  "navigation": [
-    {
-      "title": "我的云盘",
-      "page": "cloud-v2:?g=0"
-    },
-    {
-      "builtin": "home"
-    },
-    {
-      "builtin": "liked"
-    },
-    {
-      "builtin": "savedAlbums"
-    },
-    {
-      "title": "排行榜",
-      "page": "charts"
-    }
-  ],
   "settings": [
     {
       "key": "quality",
@@ -69,6 +50,27 @@
       "type": "boolean",
       "default": "",
       "help": "只显示原文歌词；当前歌曲需切换到其他歌曲再切回生效"
+    },
+    {
+      "key": "profileRankingPeriod",
+      "label": "听歌排行周期",
+      "type": "select",
+      "default": "auto",
+      "help": "选择个人主页显示的听歌排行。保存后重新打开个人主页即可生效。",
+      "options": [
+        {
+          "value": "auto",
+          "label": "自动"
+        },
+        {
+          "value": "week",
+          "label": "每周听歌排行"
+        },
+        {
+          "value": "all",
+          "label": "累计听歌排行"
+        }
+      ]
     }
   ]
 }

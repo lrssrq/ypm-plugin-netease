@@ -1,9 +1,10 @@
-// 资料库 library 导出（tracks/albums 委托与包装）与关注歌手 followedArtists（含 images 三档）。
+// Streaming Library and followed artist contracts.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { createRuntime } from "./helpers/vm-runtime.mjs";
 import test from "node:test";
 
 // vm 上下文里的对象原型属于另一个 realm，先 JSON 化再做严格比较。
@@ -84,30 +85,38 @@ test("无效艺人编号 0 归一为空，正常编号不受影响", async () =>
   assert.equal(r.models.artist({}).id, "");
 });
 
-test("资料库 tracks/albums 委托现有数据源并包装分页标志", async () => {
+test("Streaming Library preserves liked order and pages albums until an empty array", async () => {
   const r = await runtime();
   login(r);
-  r.env.reply = (p, url) => {
-    if (url.endsWith("/eapi/album/sublist")) {
-      return { code: 200, data: [{ id: 9, name: "收藏专辑", picUrl: "http://p1.music.126.net/al.jpg", artists: [{ id: 11, name: "歌手甲" }], size: 3 }] };
+  assert.equal("library" in r.plugin, false);
+  for (const name of ["search", "liked", "like", "isLiked", "savedAlbums", "saveAlbum", "followedArtists", "followArtist", "playlists", "playlist"]) {
+    assert.equal(typeof r.plugin[name], "function", name);
+  }
+  r.env.reply = likedReply;
+  const page = await r.plugin.liked({ offset: 0 });
+  assert.deepEqual(json(page.tracks.map(t => t.id)), ["101", "102", "103"]);
+  assert.equal(page.more, false);
+  for (const size of [0, 1, 49, 50, 51, 100]) {
+    const data = Array.from({ length: size }, (_, i) => ({ id: i + 1 }));
+    const albums = [];
+    const offsets = [];
+    r.env.reply = ({ limit, offset }, url) => {
+      assert.ok(url.endsWith("/eapi/album/sublist"));
+      assert.equal(limit, 50);
+      offsets.push(offset);
+      return { code: 200, data: data.slice(offset, offset + limit) };
+    };
+    for (;;) {
+      const rows = await r.plugin.savedAlbums({ offset: albums.length });
+      if (!rows.length) break;
+      albums.push(...rows);
+      assert.ok(albums.length <= size);
     }
-    return likedReply(p, url);
-  };
-  const tracks = await r.plugin.library({ kind: "tracks", offset: 0 });
-  assert.equal(json(tracks.tracks.map((t) => t.id)).join(","), "101,102,103");
-  assert.equal(tracks.more, false);
-
-  const albums = await r.plugin.library({ kind: "albums", offset: 0 });
-  assert.equal(albums.albums[0].id, "9");
-  assert.equal(albums.albums[0].saved, true);
-  assert.equal(albums.more, false);
-
-  // 3.2.0 只问 tracks 与 albums；别的 kind 给空页，不报错。
-  const empty = await r.plugin.library({ kind: "playlists", offset: 0 });
-  assert.deepEqual(json(empty.playlists), []);
-  assert.equal(empty.more, false);
+    assert.deepEqual(offsets, [...Array.from({ length: Math.ceil(size / 50) }, (_, i) => i * 50), size]);
+    assert.deepEqual(albums.map(a => a.id), data.map(a => String(a.id)));
+    assert.ok(albums.every(a => a.saved));
+  }
 });
-
 test("关注歌手列表：followedArtists 分页返回关注艺人", async () => {
   const r = await runtime();
   login(r);
@@ -195,4 +204,110 @@ test("插件清单要求 3.2.0 及以上", () => {
   assert.equal(manifest.minAppVersion, "3.2.0");
   // 3.2.0 的艺人标签走 followedArtists，不需要为头像聚合申请 interface3。
   assert.ok(!manifest.permissions.network.includes("interface3.music.163.com"));
+});
+
+test("Album writes reject ambiguous or denied outcomes and late account changes without replay", async () => {
+  const r = await runtime();
+  login(r);
+  const save = () => r.plugin.saveAlbum({ id: "7", on: true });
+  r.env.reply = () => ({ code: 403 });
+  await assert.rejects(save(), { code: "failed" });
+  r.env.reply = () => ({});
+  await assert.rejects(save(), { outcomeUnknown: true });
+  r.env.reply = () => {
+    r.store.set("sessionEpoch", (r.store.get("sessionEpoch") || 0) + 1);
+    return { code: 200, data: [{ id: 7 }] };
+  };
+  await assert.rejects(save(), { code: "signIn" });
+  await assert.rejects(r.plugin.savedAlbums(), { code: "signIn" });
+  assert.equal(r.requests.length, 4);
+});
+
+test("A repeated saved-album page fails before the host appends duplicates", async () => {
+  const r = await runtime();
+  login(r);
+  r.env.reply = () => ({ code: 200, data: [{ id: 7 }] });
+  await r.plugin.savedAlbums();
+  await assert.rejects(r.plugin.savedAlbums({ offset: 1 }), { code: "failed" });
+  assert.equal(r.requests.length, 2);
+});
+
+test("Library reload fills 1,051 liked tracks in three detail requests without changing host pages", async () => {
+  const r = await createRuntime();
+  login(r);
+  const trackIds = Array.from({ length: 1051 }, (_, i) => ({ id: i + 1, at: 1800000000000 - i }));
+  const batches = [];
+  r.env.reply = (p, url) => {
+    if (url.endsWith("/playlist/detail")) return { code: 200, playlist: { id: 555, trackCount: trackIds.length, trackIds } };
+    if (url.endsWith("/song/detail")) {
+      const songs = JSON.parse(p.c);
+      batches.push(songs.length);
+      return { code: 200, songs: songs.reverse().filter(x => x.id !== "501") };
+    }
+    return likedReply(p, url);
+  };
+  const tracks = [];
+  for (;;) {
+    const page = await r.plugin.liked({ offset: tracks.length });
+    assert.equal(page.tracks.length, page.more ? 50 : 1);
+    tracks.push(...page.tracks);
+    if (!page.more) break;
+  }
+  assert.deepEqual(batches, [500, 500, 51]);
+  assert.deepEqual(tracks.map(t => t.id), trackIds.map(t => String(t.id)));
+  assert.equal(tracks[500].unavailable, true);
+  assert.deepEqual(json(await r.plugin.isLiked({ ids: ["1", "501", "1051", "1052"] })), { 1: true, 501: true, 1051: true, 1052: false });
+});
+
+test("A late heart query cannot replace a newer Library snapshot or undo a confirmed like", async () => {
+  for (const action of ["reload", "like"]) {
+    const r = await createRuntime();
+    login(r);
+    let start, resume;
+    const started = new Promise(resolve => { start = resolve; });
+    const gate = new Promise(resolve => { resume = resolve; });
+    r.env.fetchImpl = async ({ payload, url }) => {
+      if (url.endsWith("/song/like/get")) {
+        start();
+        await gate;
+        return { code: 200, ids: [101] };
+      }
+      return likedReply(payload, url);
+    };
+    const pending = r.plugin.isLiked({ ids: ["101", "102"] });
+    await started;
+    if (action === "reload") await r.plugin.liked();
+    else await r.plugin.like({ id: "102", on: true });
+    resume();
+    if (action === "reload") {
+      assert.deepEqual(json(await pending), { 101: true, 102: true });
+      assert.deepEqual(json(r.store.get("likedIds")), ["101", "102", "103"]);
+    } else {
+      await assert.rejects(pending, { retryable: true });
+      assert.equal(r.store.has("likedIds"), false);
+    }
+  }
+});
+
+test("Malformed heart data never marks the entire Library unliked", async () => {
+  const r = await createRuntime();
+  login(r);
+  for (const ids of [undefined, null, [1, null]]) {
+    r.env.reply = () => ({ code: 200, ids });
+    await assert.rejects(r.plugin.isLiked({ ids: ["1"] }), { code: "failed" });
+    assert.equal(r.store.has("likedIds"), false);
+  }
+});
+
+test("A truncated liked playlist falls back to the membership list before caching hearts", async () => {
+  const r = await createRuntime();
+  login(r);
+  r.env.reply = (p, url) => {
+    if (url.endsWith("/playlist/detail")) return { code: 200, playlist: { id: 555, trackCount: 2, trackIds: [{ id: 1 }] } };
+    if (url.endsWith("/song/like/get")) return { code: 200, ids: [2, 1] };
+    if (url.endsWith("/song/detail")) return { code: 200, songs: JSON.parse(p.c) };
+    return likedReply(p, url);
+  };
+  assert.deepEqual(json((await r.plugin.liked()).tracks.map(t => t.id)), ["2", "1"]);
+  assert.deepEqual(json(await r.plugin.isLiked({ ids: ["1", "2"] })), { 1: true, 2: true });
 });

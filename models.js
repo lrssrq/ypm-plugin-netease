@@ -46,8 +46,64 @@ export function track(x = {}, privilege = {}) {
   };
 }
 
+// 原生胶囊只放有可靠非负整数计数的标签（含显式 0），未知计数的名称由详情页纯文本行展示，
+// 避免宿主把缺失 count 转成 0 而显示“0 首”角标与点击提示。后出现的同名可靠计数可提升该名称。
+export function playlistTagGroups(value) {
+  const entries = new Map(); // name -> { count: number | null }，保持首次出现顺序
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      let name = "";
+      let count = null;
+      if (typeof item === "string") {
+        name = item.trim();
+      } else if (item && typeof item === "object") {
+        name = String(item.name ?? "").trim();
+        const rawCount = item.count;
+        if (rawCount !== null && rawCount !== undefined && rawCount !== "" && typeof rawCount !== "boolean") {
+          const n = Number(rawCount);
+          if (Number.isSafeInteger(n) && n >= 0) count = n;
+        }
+      } else {
+        continue;
+      }
+      if (!name) continue;
+      if (!entries.has(name)) entries.set(name, { count });
+      else if (count !== null && entries.get(name).count === null) entries.get(name).count = count; // promote first reliable count
+    }
+  }
+  const counted = [];
+  const uncounted = [];
+  for (const [name, meta] of entries) {
+    if (meta.count !== null) counted.push({ name, count: meta.count });
+    else uncounted.push(name);
+  }
+  return { counted, uncounted };
+}
+
+export function playlistTags(value) {
+  return playlistTagGroups(value).counted;
+}
+
+// Only suppress the exact artwork observed on the removed song. Empty
+// embedded arrays alone do not establish that a playlist is empty.
+export function playlistArtwork(card, raw, removedImage) {
+  if (!removedImage || !card.mine || card.fixed || card.volume || raw.subscribed || raw.specialType !== 0 ||
+      raw.trackCount !== 0 || card.trackCount !== 0 || raw.tracks?.length || raw.trackIds?.length ||
+      card.imageUrl !== removedImage) return card;
+  const { imageUrl, images, ...empty } = card;
+  return empty;
+}
+
 export function playlist(x = {}, userId = "") {
-  const mine = Boolean(userId) && sid(x.creator?.userId || x.userId) === userId;
+  // 属主证据缺失、不安全数值编号或 creator/userId 字段冲突时，绝不提升为 mine: true。
+  const validOwnerVal = (v) => v !== undefined && v !== null && v !== "" && !(typeof v === "number" && !Number.isSafeInteger(v));
+  const c = x.creator?.userId, u = x.userId;
+  const ownerId = validOwnerVal(c) && validOwnerVal(u) && String(c) !== String(u)
+    ? null
+    : (validOwnerVal(c) ? String(c) : (validOwnerVal(u) ? String(u) : null));
+  const mine = Boolean(userId) && ownerId !== null && ownerId === String(userId);
+  const tags = playlistTagGroups(x.tags).counted;
+  const subtitle = typeof x.subtitle === "string" ? x.subtitle.trim() : "";
   const rawCount = x.trackCount ?? x.tracks?.length ?? (Array.isArray(x.trackIds) ? x.trackIds.length : null);
   const count = rawCount == null || rawCount === "" || typeof rawCount === "boolean" ? undefined : Number(rawCount);
   let remoteVersion = null;
@@ -58,6 +114,8 @@ export function playlist(x = {}, userId = "") {
   return {
     id: sid(x.id), name: x.name || t("未命名歌单"), imageUrl: image(x.coverImgUrl || x.picUrl),
     description: x.description || "", owner: x.creator?.nickname || "",
+    ...(subtitle ? { subtitle } : {}),
+    ...(tags.length ? { tags } : {}),
     ...(count !== undefined && Number.isFinite(count) ? { trackCount: count } : {}),
     ...(remoteVersion ? { remoteVersion } : {}),
     plays: x.playCount || 0, mine, saved: Boolean(x.subscribed),

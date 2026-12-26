@@ -1,4 +1,4 @@
-import { api, id } from "./http.js";
+import { api, fail, id } from "./http.js";
 import * as model from "../models.js";
 import { t } from "../i18n.js";
 
@@ -19,8 +19,14 @@ export async function details(ids, options = {}) {
     for (;;) {
       const index = next++;
       if (index >= batches.length) return;
+      let requestOptions;
+      if (Number.isFinite(options.deadline)) {
+        const left = options.deadline - Date.now();
+        if (left <= 0) fail("failed", "操作超时，请稍后重试");
+        requestOptions = { timeoutMs: Math.max(1, Math.floor(Math.min(20000, left))) };
+      }
       const batch = batches[index];
-      const j = await api("/api/v3/song/detail", { c: JSON.stringify(batch.map((value) => ({ id: value }))) });
+      const j = await api("/api/v3/song/detail", { c: JSON.stringify(batch.map((value) => ({ id: value }))) }, requestOptions);
       const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
       const songs = new Map((j.songs || []).map((x) => [String(x.id), model.track(x, privileges.get(String(x.id)))]));
       results[index] = batch.map((value) => songs.get(value) || { id: value, name: t("歌曲暂不可用"), unavailable: true });

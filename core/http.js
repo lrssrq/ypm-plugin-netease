@@ -101,8 +101,26 @@ function transportError(error) {
   });
 }
 
+// Scoped opt-in write diagnostics: allowlisted fields only. Never logs IDs, names, URLs,
+// cookies, headers, request bodies or account data. Preserves existing error messages.
+const DIAG_OPS = new Set(["renamePlaylist", "deletePlaylist", "createPlaylist", "addToPlaylist", "removeFromPlaylist"]);
+const DIAG_PHASES = new Set(["preflight", "write", "verify"]);
+function writeDiag(options, fields) {
+  const d = options?.diag;
+  if (!d || typeof d !== "object" || !DIAG_OPS.has(d.op) || !DIAG_PHASES.has(d.phase)) return;
+  const record = {
+    op: d.op,
+    phase: d.phase,
+    httpStatus: Number.isFinite(fields.httpStatus) ? Math.trunc(fields.httpStatus) : 0,
+    bizCode: fields.bizCode === null || fields.bizCode === undefined ? null : (Number.isFinite(Number(fields.bizCode)) ? Number(fields.bizCode) : null),
+    elapsedMs: Number.isFinite(fields.elapsedMs) && fields.elapsedMs >= 0 ? Math.round(fields.elapsedMs) : 0,
+  };
+  console.info(`[ypm-write-diag] ${JSON.stringify(record)}`);
+}
+
 export async function api(path, data = {}, options = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
+  const diagStart = Date.now();
   const epoch = Number(host.storage.get("sessionEpoch") || 0);
   const requestAccountId = String(host.storage.get("account")?.id || "");
   const jar = options.cookies !== undefined ? { ...options.cookies } : (cookiesIfReady() ?? await getCookies());
@@ -134,8 +152,13 @@ export async function api(path, data = {}, options = {}) {
       body: new URLSearchParams({ params }).toString(),
       signal: AbortSignal.timeout(options.timeoutMs ?? 20000),
     });
-  } catch (error) { throw transportError(error); }
+  } catch (error) {
+    writeDiag(options, { httpStatus: 0, bizCode: null, elapsedMs: Date.now() - diagStart });
+    throw transportError(error);
+  }
   if (!response.ok) {
+    writeDiag(options, { httpStatus: response.status, bizCode: null, elapsedMs: Date.now() - diagStart });
+    if (options.allowMissing && [404, 410].includes(response.status)) return null;
     if (response.status === 401) fail("signIn", "网易云登录已失效，请重新登录");
     fail("failed", t("网易云服务暂时不可用（HTTP {status}），请稍后重试", { status: response.status }), response.status === 429 || response.status >= 500);
   }
@@ -149,6 +172,8 @@ export async function api(path, data = {}, options = {}) {
   const code = Number(result.code ?? 200);
   // 扫码的等待、已扫码、过期状态不是通用接口错误。
   if (!options.raw && code !== 200) {
+    writeDiag(options, { httpStatus: response.status, bizCode: code, elapsedMs: Date.now() - diagStart });
+    if (options.allowMissing && [404, 410].includes(code)) return null;
     if ([301, 302, 401].includes(code)) fail("signIn", "网易云登录已失效，请重新登录");
     if (code === -462 || code === 405) fail("failed", "网易云要求安全验证，请先在网易云官方客户端完成验证，再稍后扫码重试");
     fail("failed", t("网易云请求失败（{code}）：{message}", { code, message: redactSensitiveText(result.message || result.msg || t("请稍后重试"), jar).slice(0, 180) }));

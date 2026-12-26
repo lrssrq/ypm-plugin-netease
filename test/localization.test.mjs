@@ -25,7 +25,7 @@ for (const file of sourceFiles) {
 }
 sourceKeys.add(manifest.name);
 sourceKeys.add(manifest.description);
-for (const entry of manifest.navigation) if (entry.title) sourceKeys.add(entry.title);
+assert.equal(manifest.navigation, undefined, "stock MyGo ignores plugin.json navigation; sidebar rail is fixed");
 for (const item of manifest.settings || []) {
   sourceKeys.add(item.label); if (item.help) sourceKeys.add(item.help);
   for (const option of item.options || []) sourceKeys.add(option.label);
@@ -283,7 +283,7 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   // 大卡用掉的推荐歌单不再重复出现在下面的歌单架里
   assert.equal(home.sections.find((s) => s.style === "shelf").playlists.map((p) => p.id).join(","), "88");
   // 有日推大卡时不再重复放每日推荐链接
-  assert.ok(!home.sections.some((s) => s.links?.some((l) => l.page === "daily")));
+  assert.ok(!home.sections.some((s) => s.links));
   // 北京时间跨日后，刷新首页必须引用新的详情缓存键。
   r.env.now += 1000;
   const nextHome = await r.plugin.home();
@@ -308,6 +308,12 @@ for (const locale of Object.keys(dictionaries)) {
   test(`${locale}：导航、分类、占位、错误和扫码提示均使用当前语言`, async () => {
     const r = await runtime(locale);
     const d = dictionaries[locale];
+    r.env.body = { code: 200, albums: [] };
+    const albums = await r.plugin.browse({ page: "new-albums:EA:30" });
+    assert.deepEqual(Array.from(albums.filters[0], v => v.title), ["全部", "华语", "欧美", "韩国", "日本"].map(k => d[k]));
+    assert.equal(albums.filters[1][0].title, d["上一页"]);
+    assert.equal(r.requests[0].payload.area, "EA");
+    r.env.body = null;
     const page = await r.plugin.browse({ page: "square:华语" });
     assert.equal(page.title, d["歌单广场"]);
     const tabs = await r.plugin.browse({});
@@ -1062,7 +1068,7 @@ test("首页推荐流失败时退回个性化歌单，未登录不请求 feed", 
     return { code: 200 };
   };
   const guestHome = await guest.plugin.home();
-  assert.ok(guestHome.sections.every((s) => s.style === "shelf" || s.links));
+  assert.ok(guestHome.sections.every((s) => !s.links));
   assert.ok(!guest.requests.some((q) => String(q.url).endsWith("/eapi/homepage/block/page")));
 });
 
