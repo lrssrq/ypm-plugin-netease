@@ -1,39 +1,52 @@
 // Build the runtime package from the current working tree. The tar.gz writer is
 // implemented here (ustar + gzip) so Unix executable bits are explicit even
 // when packaging on Windows. The zip uses Windows bsdtar's auto format.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(path.join(root, "plugin.json"), "utf8"));
-const version = manifest.version;
-const stageRoot = path.join(root, ".work", "release-stage");
-const stage = path.join(stageRoot, "ypm-plugin-netease");
-const dist = path.join(root, "dist");
-rmSync(stageRoot, { recursive: true, force: true });
-mkdirSync(stage, { recursive: true });
-mkdirSync(dist, { recursive: true });
-// Only runtime files and license/readme notices are shipped. Tests, benchmarks,
-// maintenance docs and release tooling stay in the source repository.
-const runtimeEntries = ["plugin.json", "index.js", "client.js", "models.js", "i18n.js", "icon.jpg", "LICENSE", "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "locales", "core", "services"];
-for (const entry of runtimeEntries) {
-  if (!existsSync(path.join(root, entry))) throw new Error(`missing runtime entry ${entry}`);
-  cpSync(path.join(root, entry), path.join(stage, entry), { recursive: true });
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== "--tag")) {
+  throw new Error("Usage: node scripts/package-release.mjs [--tag 1.4.0]");
 }
-// Avoid shipping a machine-specific build timestamp? build-report is metadata
-// only; it contains no credentials and is useful for verifying the binaries.
-const zipPath = path.join(dist, `ypm-plugin-netease-${version}.zip`);
-const tarPath = path.join(dist, `ypm-plugin-netease-${version}.tar.gz`);
-rmSync(zipPath, { force: true });
-rmSync(tarPath, { force: true });
-const tar = process.platform === "win32" ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
-const zipped = spawnSync(tar, ["-a", "-c", "-f", zipPath, "-C", stageRoot, "ypm-plugin-netease"], { encoding: "utf8" });
-if (zipped.error) throw zipped.error;
-if (zipped.status !== 0) throw new Error(`zip failed: ${zipped.stderr}`);
+const version = args.length ? args[1] : manifest.version;
+if (typeof version !== "string" || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+  throw new Error("Expected three numeric components without a prefix or suffix, e.g. 1.4.0");
+}
+const dist = path.join(root, "dist");
+const tar = process.platform === "win32" ? path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "bsdtar";
+const work = path.join(root, ".work");
+mkdirSync(work, { recursive: true });
+const stageRoot = mkdtempSync(path.join(work, "release-"));
+try {
+  build(stageRoot);
+} finally {
+  rmSync(stageRoot, { recursive: true, force: true });
+}
+
+function stageRuntime(stage) {
+  mkdirSync(stage);
+  const files = ["index.js", "client.js", "models.js", "i18n.js", "icon.jpg", "LICENSE", "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md"];
+  for (const dir of ["locales", "core", "services"]) {
+    const extension = dir === "locales" ? ".json" : ".js";
+    mkdirSync(path.join(stage, dir));
+    for (const entry of readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      if (entry.isFile() && !entry.name.startsWith(".") && entry.name.endsWith(extension)) files.push(path.join(dir, entry.name));
+    }
+  }
+  for (const file of files) {
+    const source = path.join(root, file);
+    if (!lstatSync(source).isFile()) throw new Error("Invalid runtime file: " + file);
+    copyFileSync(source, path.join(stage, file));
+  }
+  writeFileSync(path.join(stage, "plugin.json"), JSON.stringify({ ...manifest, version }, null, 2) + "\n");
+}
 
 function walk(directory, prefix = "") {
   const entries = [];
@@ -73,22 +86,47 @@ function header(name, size, mode, type) {
   writeString(block, 148, 8, `${sum.toString(8).padStart(6, "0")}\0 `);
   return block;
 }
-const chunks = [];
-for (const entry of walk(stage, "ypm-plugin-netease")) {
-  const mode = entry.directory ? 0o755 : 0o644;
-  if (entry.directory) {
-    chunks.push(header(entry.relative, 0, mode, "5"));
-  } else {
-    const data = readFileSync(entry.full);
-    chunks.push(header(entry.relative, data.length, mode, "0"));
-    chunks.push(data);
-    const padding = (512 - (data.length % 512)) % 512;
-    if (padding) chunks.push(Buffer.alloc(padding, 0));
+function build(stageRoot) {
+  const name = "ypm-plugin-netease";
+  const stage = path.join(stageRoot, name);
+  stageRuntime(stage);
+  const zipPath = path.join(stageRoot, name + "-" + version + ".zip");
+  const tarPath = path.join(stageRoot, name + "-" + version + ".tar.gz");
+  execFileSync(tar, ["-a", "-c", "-f", zipPath, "-C", stageRoot, name]);
+
+  const chunks = [];
+  for (const entry of walk(stage, "ypm-plugin-netease")) {
+    const mode = entry.directory ? 0o755 : 0o644;
+    if (entry.directory) {
+      chunks.push(header(entry.relative, 0, mode, "5"));
+    } else {
+      const data = readFileSync(entry.full);
+      chunks.push(header(entry.relative, data.length, mode, "0"));
+      chunks.push(data);
+      const padding = (512 - (data.length % 512)) % 512;
+      if (padding) chunks.push(Buffer.alloc(padding, 0));
+    }
   }
+  chunks.push(Buffer.alloc(1024, 0));
+  writeFileSync(tarPath, gzipSync(Buffer.concat(chunks), { level: 9 }));
+
+  const sha256 = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+  const contents = dir => walk(dir).filter(e => !e.directory).map(e => [e.relative, sha256(e.full)]);
+  const expected = contents(stage);
+  const archives = [zipPath, tarPath];
+  for (const archive of archives) {
+    const extracted = mkdtempSync(path.join(stageRoot, "verify-"));
+    execFileSync(tar, ["-xf", archive, "-C", extracted]);
+    assert.deepEqual(readdirSync(extracted), [name]);
+    assert.deepEqual(contents(path.join(extracted, name)), expected, "Archive content mismatch");
+  }
+
+  mkdirSync(dist, { recursive: true });
+  const sums = archives.map(file => {
+    const basename = path.basename(file);
+    copyFileSync(file, path.join(dist, basename));
+    return sha256(file) + "  " + basename;
+  });
+  writeFileSync(path.join(dist, "SHA256SUMS.txt"), sums.join("\n") + "\n");
+  console.log(sums.join("\n"));
 }
-chunks.push(Buffer.alloc(1024, 0));
-writeFileSync(tarPath, gzipSync(Buffer.concat(chunks), { level: 9 }));
-const checksumFiles = [zipPath, tarPath];
-const sums = checksumFiles.map((file) => `${createHash("sha256").update(readFileSync(file)).digest("hex")}  ${path.relative(root, file).replaceAll("\\", "/")}`);
-writeFileSync(path.join(dist, "SHA256SUMS.txt"), `${sums.join("\n")}\n`, "utf8");
-console.log(sums.join("\n"));
